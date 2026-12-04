@@ -48,7 +48,9 @@ class vtkOpenXREnvironmentDepthOcclusionPrePass;
 
 VTK_ABI_NAMESPACE_BEGIN
 
+class vtkDoubleArray;
 class vtkMatrix4x4;
+class vtkPoints;
 class vtkOpenXRSceneObserver;
 
 class VTKRENDERINGOPENXR_EXPORT vtkOpenXRRenderWindow : public vtkVRRenderWindow
@@ -157,6 +159,16 @@ public:
    * to tell hands from controllers.
    */
   std::string GetInteractionProfileOfHand(int hand);
+
+  /**
+   * The joints of a tracked hand (0: left, 1: right; XR_EXT_hand_tracking)
+   * in world coordinates: the 26 joints of XrHandJointEXT in its order
+   * (palm, wrist, then thumb to little finger, from the base to the tip) in
+   * `points`, and their radii (world) in `radii` if given. Returns false,
+   * leaving them untouched, when the hand is not tracked. E.g. to draw the
+   * hands when the controllers are put down.
+   */
+  bool GetHandJoints(int hand, vtkPoints* points, vtkDoubleArray* radii = nullptr);
 
   ///@{
   /**

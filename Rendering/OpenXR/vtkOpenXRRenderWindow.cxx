@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "vtkOpenXRRenderWindow.h"
 
+#include "vtkDoubleArray.h"
 #include "vtkGlobFileNames.h"
+#include "vtkMatrix4x4.h"
 #include "vtkObjectFactory.h"
 #include "vtkOpenGLState.h"
 #include "vtkOpenXR.h"
@@ -13,6 +15,7 @@
 #include "vtkOpenXRRenderer.h"
 #include "vtkOpenXRSceneObserver.h"
 #include "vtkOpenXRUtilities.h"
+#include "vtkPoints.h"
 #include "vtkRendererCollection.h"
 #include "vtkResourceFileLocator.h"
 #include "vtkVRCamera.h"
@@ -681,6 +684,52 @@ std::string vtkOpenXRRenderWindow::GetInteractionProfileOfHand(int hand)
 {
   auto found = this->Internal->CurrentInteractionProfiles.find(static_cast<uint32_t>(hand));
   return found != this->Internal->CurrentInteractionProfiles.end() ? found->second : std::string();
+}
+
+//------------------------------------------------------------------------------
+bool vtkOpenXRRenderWindow::GetHandJoints(int hand, vtkPoints* points, vtkDoubleArray* radii)
+{
+  if (!points)
+  {
+    return false;
+  }
+  std::array<XrHandJointLocationEXT, XR_HAND_JOINT_COUNT_EXT> joints{};
+  if (!vtkOpenXRManager::GetInstance().LocateHandJoints(hand, joints.data()))
+  {
+    return false;
+  }
+  vtkNew<vtkMatrix4x4> physicalToWorld;
+  this->GetPhysicalToWorldMatrix(physicalToWorld);
+  const double scale = this->GetPhysicalScale();
+  points->SetNumberOfPoints(XR_HAND_JOINT_COUNT_EXT);
+  if (radii)
+  {
+    radii->SetNumberOfComponents(1);
+    radii->SetNumberOfTuples(XR_HAND_JOINT_COUNT_EXT);
+  }
+  for (int i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i)
+  {
+    const XrHandJointLocationEXT& joint = joints[i];
+    if (!(joint.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT))
+    {
+      return false;
+    }
+    const double physical[4] = { joint.pose.position.x, joint.pose.position.y,
+      joint.pose.position.z, 1.0 };
+    double world[4];
+    physicalToWorld->MultiplyPoint(physical, world);
+    points->SetPoint(i, world);
+    if (radii)
+    {
+      radii->SetValue(i, joint.radius * scale);
+    }
+  }
+  points->Modified();
+  if (radii)
+  {
+    radii->Modified();
+  }
+  return true;
 }
 
 //------------------------------------------------------------------------------

@@ -10,3 +10,7 @@ now drive the scene when the controllers are put down.
 `vtkOpenXRRenderWindow::GetInteractionProfileOfHand()` gives the profile the
 runtime reports for each hand (also in Python), to tell bare hands from
 controllers.
+
+`vtkOpenXRRenderWindow::GetHandJoints()` gives the 26 joints of a tracked
+hand (`XR_EXT_hand_tracking`, enabled when offered) in world coordinates,
+with their radii: the hand trackers are created with the session.

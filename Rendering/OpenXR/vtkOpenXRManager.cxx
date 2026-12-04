@@ -181,6 +181,9 @@ bool vtkOpenXRManager::Initialize(vtkOpenXRRenderWindow* xrWindow)
     return false;
   }
 
+  // optional: the joints of the hands
+  this->CreateHandTrackers();
+
   if (!this->LoadControllerModels())
   {
     vtkWarningWithObjectMacro(nullptr, "Initialize failed to LoadController Models");
@@ -203,6 +206,7 @@ void vtkOpenXRManager::Finalize()
   this->StopEnvironmentDepth();
   this->StopFBPassthrough();
   this->DestroyActionSets();
+  this->DestroyHandTrackers();
   xrRequestExitSession(this->Session);
   xrEndSession(this->Session);
   xrDestroySession(this->Session);
@@ -1487,6 +1491,75 @@ bool vtkOpenXRManager::CreateSystemProperties()
   this->PrintSupportedViewConfigs();
 
   return true;
+}
+
+//------------------------------------------------------------------------------
+bool vtkOpenXRManager::CreateHandTrackers()
+{
+  if (!this->OptionalExtensions.HandTrackingSupported || this->Session == XR_NULL_HANDLE)
+  {
+    return false;
+  }
+  PFN_xrCreateHandTrackerEXT createHandTracker = nullptr;
+  xrGetInstanceProcAddr(this->Instance, "xrCreateHandTrackerEXT",
+    reinterpret_cast<PFN_xrVoidFunction*>(&createHandTracker));
+  xrGetInstanceProcAddr(this->Instance, "xrLocateHandJointsEXT",
+    reinterpret_cast<PFN_xrVoidFunction*>(&this->LocateHandJointsFunction));
+  xrGetInstanceProcAddr(this->Instance, "xrDestroyHandTrackerEXT",
+    reinterpret_cast<PFN_xrVoidFunction*>(&this->DestroyHandTrackerFunction));
+  if (!createHandTracker || !this->LocateHandJointsFunction || !this->DestroyHandTrackerFunction)
+  {
+    this->LocateHandJointsFunction = nullptr;
+    return false;
+  }
+  bool created = false;
+  for (int hand : { ControllerIndex::Left, ControllerIndex::Right })
+  {
+    XrHandTrackerCreateInfoEXT createInfo{ XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT };
+    createInfo.hand = hand == ControllerIndex::Left ? XR_HAND_LEFT_EXT : XR_HAND_RIGHT_EXT;
+    createInfo.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+    created |= this->XrCheckOutput(vtkOpenXRManager::WarningOutput,
+      createHandTracker(this->Session, &createInfo, &this->HandTrackers[hand]),
+      "Failed to create a hand tracker");
+  }
+  return created;
+}
+
+//------------------------------------------------------------------------------
+void vtkOpenXRManager::DestroyHandTrackers()
+{
+  for (auto& tracker : this->HandTrackers)
+  {
+    if (tracker != XR_NULL_HANDLE && this->DestroyHandTrackerFunction)
+    {
+      this->DestroyHandTrackerFunction(tracker);
+    }
+    tracker = XR_NULL_HANDLE;
+  }
+  this->LocateHandJointsFunction = nullptr;
+}
+
+//------------------------------------------------------------------------------
+bool vtkOpenXRManager::LocateHandJoints(int hand, XrHandJointLocationEXT* joints)
+{
+  if (hand < 0 || hand > 1 || !joints || !this->LocateHandJointsFunction ||
+    this->HandTrackers[hand] == XR_NULL_HANDLE || this->ReferenceSpace == XR_NULL_HANDLE)
+  {
+    return false;
+  }
+  XrHandJointsLocateInfoEXT locateInfo{ XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT };
+  locateInfo.baseSpace = this->ReferenceSpace;
+  locateInfo.time = this->GetPredictedDisplayTime();
+  XrHandJointLocationsEXT locations{ XR_TYPE_HAND_JOINT_LOCATIONS_EXT };
+  locations.jointCount = XR_HAND_JOINT_COUNT_EXT;
+  locations.jointLocations = joints;
+  if (!this->XrCheckOutput(vtkOpenXRManager::DebugOutput,
+        this->LocateHandJointsFunction(this->HandTrackers[hand], &locateInfo, &locations),
+        "Failed to locate the hand joints"))
+  {
+    return false;
+  }
+  return locations.isActive == XR_TRUE;
 }
 
 //------------------------------------------------------------------------------

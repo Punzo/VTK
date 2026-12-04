@@ -587,6 +587,14 @@ public:
   XrEnvironmentBlendMode GetEnvironmentBlendMode() const { return this->EnvironmentBlendMode; }
   ///@}
 
+  /**
+   * The joints of a tracked hand (XR_EXT_hand_tracking; hand: 0 left, 1
+   * right) at the predicted display time, in the reference (physical)
+   * space: XR_HAND_JOINT_COUNT_EXT locations. Returns false when the hand
+   * is not tracked (no extension, hand not seen).
+   */
+  bool LocateHandJoints(int hand, XrHandJointLocationEXT* joints);
+
 protected:
   vtkOpenXRManager();
   ~vtkOpenXRManager() = default;
@@ -630,6 +638,15 @@ protected:
    * \pre CreateGraphicsBinding must be called
    */
   bool CreateSession();
+  ///@}
+
+  ///@{
+  /**
+   * The hand trackers (XR_EXT_hand_tracking) of the session, when the
+   * runtime tracks the hands: created with the session, destroyed before it.
+   */
+  bool CreateHandTrackers();
+  void DestroyHandTrackers();
   ///@}
 
   ///@{
@@ -805,6 +822,12 @@ protected:
   // WaitAndBeginFrame()/LocateViews(), consumed by EndFrame() and
   // UpdateActionData(). Public getters expose specific fields.
   vtkOpenXRFrameContext CurrentFrame;
+
+  // XR_EXT_hand_tracking: a tracker per hand and the functions of the
+  // extension
+  std::array<XrHandTrackerEXT, 2> HandTrackers{ { XR_NULL_HANDLE, XR_NULL_HANDLE } };
+  PFN_xrLocateHandJointsEXT LocateHandJointsFunction = nullptr;
+  PFN_xrDestroyHandTrackerEXT DestroyHandTrackerFunction = nullptr;
 
   bool SessionRunning = false;
   // Set to true by WaitAndBeginFrame() and reset by EndFrame().
