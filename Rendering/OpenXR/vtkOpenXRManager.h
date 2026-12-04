@@ -248,6 +248,14 @@ public:
   bool IsEnvironmentDepthSupported() { return this->OptionalExtensions.EnvironmentDepthSupported; }
 
   /**
+   * Return true if the runtime supports XR_MNDX_egl_enable, i.e. accepts an
+   * OpenGL context created with EGL (XrGraphicsBindingEGLMNDX).
+   *
+   * This value is defined by `vtkOpenXRManager::Initialize`.
+   */
+  bool IsEGLEnableSupported() { return this->OptionalExtensions.EGLEnableSupported; }
+
+  /**
    * Return true if environment depth is currently active (provider started successfully).
    */
   bool IsEnvironmentDepthActive() { return this->EnvDepthActive; }
@@ -749,6 +757,7 @@ protected:
     bool SceneMarkerSupported{ false };
     bool FBPassthroughSupported{ false };
     bool EnvironmentDepthSupported{ false };
+    bool EGLEnableSupported{ false };
   } OptionalExtensions;
   ///@}
 

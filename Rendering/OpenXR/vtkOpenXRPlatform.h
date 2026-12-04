@@ -38,6 +38,13 @@
 #include <vtkglad/include/glad/glx.h>
 #endif
 
+#ifdef VTK_OPENGL_HAS_EGL
+// XR_MNDX_egl_enable: an OpenGL context created with EGL (Wayland sessions,
+// no display server) is given to the runtime with XrGraphicsBindingEGLMNDX.
+#define XR_USE_PLATFORM_EGL
+#include <vtkglad/include/glad/egl.h>
+#endif
+
 #include <openxr/openxr_platform.h>
 #include <openxr/openxr_reflection.h>
 

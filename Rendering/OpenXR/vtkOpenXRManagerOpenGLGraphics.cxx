@@ -26,6 +26,10 @@ struct vtkXVisualInfo : public XVisualInfo
 VTK_ABI_NAMESPACE_END
 #endif // VTK_USE_X
 
+#ifdef XR_USE_PLATFORM_EGL
+#include "vtkEGLRenderWindow.h"
+#endif
+
 VTK_ABI_NAMESPACE_BEGIN
 class vtkOpenXRManagerOpenGLGraphics::PIMPL
 {
@@ -117,6 +121,16 @@ void vtkOpenXRManagerOpenGLGraphics::EnumerateSwapchainImages(
 //------------------------------------------------------------------------------
 bool vtkOpenXRManagerOpenGLGraphics::CreateGraphicsBinding(vtkOpenGLRenderWindow* helperWindow)
 {
+#ifdef XR_USE_PLATFORM_EGL
+  // An EGL context (the default render window of Wayland sessions and of systems
+  // without a display server) is given to the runtime with XR_MNDX_egl_enable:
+  // the GLX binding below cannot describe it.
+  if (vtkEGLRenderWindow::SafeDownCast(helperWindow))
+  {
+    return this->CreateEGLGraphicsBinding();
+  }
+#endif
+
 #ifdef VTK_USE_X
   // Create the XrGraphicsBindingOpenGLXlibKHR structure
   // That will be in the next chain of the XrSessionCreateInfo
@@ -142,7 +156,14 @@ bool vtkOpenXRManagerOpenGLGraphics::CreateGraphicsBinding(vtkOpenGLRenderWindow
 
   if (glxHelperWindow == nullptr)
   {
-    xoglRenWin->InitializeFromCurrentContext();
+    // GLX entry points are loaded only once a GLX window was initialized.
+    if (glXGetCurrentContext == nullptr || !xoglRenWin->InitializeFromCurrentContext())
+    {
+      vtkErrorMacro(<< "No current GLX context: the OpenXR session needs the OpenGL context of "
+                       "an X11 (GLX) or EGL render window, not of "
+                    << (helperWindow ? helperWindow->GetClassName() : "(none)") << ".");
+      return false;
+    }
     glxHelperWindow = xoglRenWin;
   }
 
@@ -152,6 +173,12 @@ bool vtkOpenXRManagerOpenGLGraphics::CreateGraphicsBinding(vtkOpenGLRenderWindow
   graphicsBindingGLX->xDisplay = glxHelperWindow->GetDisplayId();
   graphicsBindingGLX->glxDrawable = glxHelperWindow->GetWindowId();
   graphicsBindingGLX->glxContext = glXGetCurrentContext();
+  if (graphicsBindingGLX->glxContext == nullptr)
+  {
+    vtkErrorMacro(<< "The GLX context of the helper window is not current (glXMakeCurrent "
+                     "failed?): the OpenXR session cannot be created.");
+    return false;
+  }
   graphicsBindingGLX->visualid = v->visualid;
   graphicsBindingGLX->glxFBConfig = *fbConfig;
 
@@ -203,6 +230,55 @@ bool vtkOpenXRManagerOpenGLGraphics::CheckGraphicsRequirements(XrInstance instan
 
   return true;
 }
+
+#ifdef XR_USE_PLATFORM_EGL
+//------------------------------------------------------------------------------
+bool vtkOpenXRManagerOpenGLGraphics::CreateEGLGraphicsBinding()
+{
+  if (!vtkOpenXRManager::GetInstance().IsEGLEnableSupported())
+  {
+    vtkErrorMacro(<< "The OpenGL context is an EGL context but the OpenXR runtime does not "
+                     "support " XR_MNDX_EGL_ENABLE_EXTENSION_NAME
+                     ". Use an X11 (GLX) render window, e.g. with "
+                     "VTK_DEFAULT_OPENGL_WINDOW=vtkXOpenGLRenderWindow.");
+    return false;
+  }
+
+  EGLDisplay display = eglGetCurrentDisplay();
+  EGLContext context = eglGetCurrentContext();
+  if (display == EGL_NO_DISPLAY || context == EGL_NO_CONTEXT)
+  {
+    vtkErrorMacro(<< "No current EGL context: the OpenXR session cannot be created.");
+    return false;
+  }
+
+  // The config the context was created with.
+  EGLint configId = 0;
+  EGLConfig config = nullptr;
+  EGLint numConfigs = 0;
+  if (eglQueryContext(display, context, EGL_CONFIG_ID, &configId))
+  {
+    const EGLint attributes[] = { EGL_CONFIG_ID, configId, EGL_NONE };
+    eglChooseConfig(display, attributes, &config, 1, &numConfigs);
+  }
+  if (numConfigs < 1)
+  {
+    vtkErrorMacro(<< "Cannot find the EGL config of the current context (EGL error 0x" << std::hex
+                  << eglGetError() << std::dec << ").");
+    return false;
+  }
+
+  auto binding = std::make_shared<XrGraphicsBindingEGLMNDX>();
+  binding->type = XR_TYPE_GRAPHICS_BINDING_EGL_MNDX;
+  binding->next = nullptr;
+  binding->getProcAddress = reinterpret_cast<PFN_xrEglGetProcAddressMNDX>(eglGetProcAddress);
+  binding->display = display;
+  binding->config = config;
+  binding->context = context;
+  this->GraphicsBinding = binding;
+  return true;
+}
+#endif
 
 //------------------------------------------------------------------------------
 const char* vtkOpenXRManagerOpenGLGraphics::GetBackendExtensionName()

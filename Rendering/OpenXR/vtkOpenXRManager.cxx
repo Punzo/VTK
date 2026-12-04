@@ -1144,6 +1144,13 @@ std::vector<const char*> vtkOpenXRManager::SelectExtensions(vtkOpenXRRenderWindo
   this->RenderingBackendExtensionSupported =
     EnableExtensionIfSupported(this->GraphicsStrategy->GetBackendExtensionName());
 
+#ifdef XR_USE_PLATFORM_EGL
+  // Lets the OpenGL backend give the runtime an EGL context (see
+  // vtkOpenXRManagerOpenGLGraphics::CreateGraphicsBinding).
+  this->OptionalExtensions.EGLEnableSupported =
+    EnableExtensionIfSupported(XR_MNDX_EGL_ENABLE_EXTENSION_NAME);
+#endif
+
   this->OptionalExtensions.ControllerModelExtensionSupported =
     EnableExtensionIfSupported(XR_MSFT_CONTROLLER_MODEL_EXTENSION_NAME);
 
@@ -1261,6 +1268,10 @@ void vtkOpenXRManager::PrintOptionalExtensions()
   if (this->OptionalExtensions.HandTrackingSupported)
   {
     std::cout << "Optional extensions HandTracking is supported" << std::endl;
+  }
+  if (this->OptionalExtensions.EGLEnableSupported)
+  {
+    std::cout << "Optional extensions EGLEnable is supported" << std::endl;
   }
   if (this->OptionalExtensions.HandInteractionSupported)
   {

@@ -68,7 +68,10 @@ public:
   ///@}
 
   /**
-   * Fill the pointer to the XrGraphicsBindingOpenGL structure.
+   * Fill the graphics binding structure from the current OpenGL context of \p helperWindow:
+   * XrGraphicsBindingEGLMNDX when it is an EGL window (needs XR_MNDX_egl_enable),
+   * XrGraphicsBindingOpenGLXlibKHR on X11, XrGraphicsBindingOpenGLWin32KHR on Windows.
+   * Return false, with an error, when no binding can be made.
    */
   bool CreateGraphicsBinding(vtkOpenGLRenderWindow* helperWindow) override;
 
@@ -104,7 +107,17 @@ protected:
    */
   void EnumerateSwapchainImages(XrSwapchain swapchain, SwapchainImagesOpenGL& swapchainImages);
 
-  std::shared_ptr<XrGraphicsBindingOpenGL> GraphicsBinding;
+  /**
+   * Fill GraphicsBinding with an XrGraphicsBindingEGLMNDX made from the current EGL context.
+   * Only when VTK is built with EGL (XR_USE_PLATFORM_EGL); needs XR_MNDX_egl_enable.
+   */
+  bool CreateEGLGraphicsBinding();
+
+  /**
+   * The graphics binding given to xrCreateSession: XrGraphicsBindingOpenGLXlibKHR (GLX),
+   * XrGraphicsBindingEGLMNDX (EGL) or XrGraphicsBindingOpenGLWin32KHR.
+   */
+  std::shared_ptr<void> GraphicsBinding;
 
 private:
   vtkOpenXRManagerOpenGLGraphics(const vtkOpenXRManagerOpenGLGraphics&) = delete;
