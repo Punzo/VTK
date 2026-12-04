@@ -6,3 +6,7 @@ profile (`/interaction_profiles/ext/hand_interaction_ext`): the aim pose of
 each hand is the hand pose and a pinch is the trigger action. On Meta Quest
 headsets (and other runtimes without `XR_MSFT_hand_interaction`) the hands
 now drive the scene when the controllers are put down.
+
+`vtkOpenXRRenderWindow::GetInteractionProfileOfHand()` gives the profile the
+runtime reports for each hand (also in Python), to tell bare hands from
+controllers.

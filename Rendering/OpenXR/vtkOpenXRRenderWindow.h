@@ -149,6 +149,15 @@ public:
   std::string& GetCurrentInteractionProfile(uint32_t);
   void SetCurrentInteractionProfile(uint32_t, const std::string& profile);
 
+  /**
+   * The interaction profile of a hand (0: left, 1: right) as the runtime
+   * reports it, e.g. "/interaction_profiles/oculus/touch_controller", or
+   * "/interaction_profiles/ext/hand_interaction_ext" while bare hands are
+   * tracked; empty until the runtime reports one. Also for the wrappers,
+   * to tell hands from controllers.
+   */
+  std::string GetInteractionProfileOfHand(int hand);
+
   ///@{
   /**
    * Get/Set a custom path to look for the controllers models.

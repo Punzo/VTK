@@ -677,6 +677,13 @@ std::string& vtkOpenXRRenderWindow::GetCurrentInteractionProfile(uint32_t hand)
 }
 
 //------------------------------------------------------------------------------
+std::string vtkOpenXRRenderWindow::GetInteractionProfileOfHand(int hand)
+{
+  auto found = this->Internal->CurrentInteractionProfiles.find(static_cast<uint32_t>(hand));
+  return found != this->Internal->CurrentInteractionProfiles.end() ? found->second : std::string();
+}
+
+//------------------------------------------------------------------------------
 void vtkOpenXRRenderWindow::SetCurrentInteractionProfile(uint32_t hand, const std::string& profile)
 {
   std::string currentValue = this->Internal->CurrentInteractionProfiles[hand];
