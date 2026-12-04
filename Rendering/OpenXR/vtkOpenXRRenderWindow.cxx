@@ -318,17 +318,31 @@ void vtkOpenXRRenderWindow::Finalize()
   this->EnvDepthPrePass.reset();
 #endif
 
-  // Destroy the GL context before XR teardown. The Meta OpenXR runtime's
-  // XR_FB_passthrough layer deadlocks during xrDestroyInstance when a GL
-  // context is still current. Destroying the context first causes the
-  // runtime to skip its internal GL cleanup (the driver reclaims those
-  // resources anyway) and avoids the hang.
-  if (this->HelperWindow && this->HelperWindow->GetGenericContext())
+  const bool hasContext = this->HelperWindow && this->HelperWindow->GetGenericContext();
+  if (this->UsePassthrough)
   {
-    this->HelperWindow->Finalize();
+    // Destroy the GL context before XR teardown. The Meta OpenXR runtime's
+    // XR_FB_passthrough layer deadlocks during xrDestroyInstance when a GL
+    // context is still current. Destroying the context first causes the
+    // runtime to skip its internal GL cleanup (the driver reclaims those
+    // resources anyway) and avoids the hang.
+    if (hasContext)
+    {
+      this->HelperWindow->Finalize();
+    }
+    vtkOpenXRManager::GetInstance().Finalize();
   }
-
-  vtkOpenXRManager::GetInstance().Finalize();
+  else
+  {
+    // The session was created with the context (and display) of the helper window
+    // in its graphics binding: they must stay valid until xrDestroySession, where
+    // runtimes release their OpenGL objects (Monado and WiVRn call GLX/EGL there).
+    vtkOpenXRManager::GetInstance().Finalize();
+    if (hasContext)
+    {
+      this->HelperWindow->Finalize();
+    }
+  }
 
   this->VRInitialized = false;
 }
