@@ -1169,6 +1169,12 @@ std::vector<const char*> vtkOpenXRManager::SelectExtensions(vtkOpenXRRenderWindo
   this->OptionalExtensions.HandInteractionSupported =
     EnableExtensionIfSupported(XR_MSFT_HAND_INTERACTION_EXTENSION_NAME);
 
+  // The hands of runtimes other than Windows Mixed Reality (e.g. Meta Quest
+  // headsets, Monado): their own interaction profile, bound in
+  // vtk_openxr_binding_ext_hand_interaction.json
+  this->OptionalExtensions.ExtHandInteractionSupported =
+    EnableExtensionIfSupported(XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
+
   this->OptionalExtensions.RemotingSupported =
     EnableExtensionIfSupported(this->ConnectionStrategy->GetExtensionName());
 
@@ -1277,6 +1283,10 @@ void vtkOpenXRManager::PrintOptionalExtensions()
   if (this->OptionalExtensions.HandInteractionSupported)
   {
     std::cout << "Optional extensions HandInteraction is supported" << std::endl;
+  }
+  if (this->OptionalExtensions.ExtHandInteractionSupported)
+  {
+    std::cout << "Optional extensions XR_EXT_hand_interaction is supported" << std::endl;
   }
   if (this->OptionalExtensions.RemotingSupported)
   {

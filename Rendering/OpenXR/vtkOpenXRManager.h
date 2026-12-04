@@ -751,6 +751,7 @@ protected:
     bool UnboundedRefSpaceSupported{ false };
     bool SpatialAnchorSupported{ false };
     bool HandInteractionSupported{ false };
+    bool ExtHandInteractionSupported{ false };
     bool HandTrackingSupported{ false };
     bool RemotingSupported{ false };
     bool SceneUnderstandingSupported{ false };
