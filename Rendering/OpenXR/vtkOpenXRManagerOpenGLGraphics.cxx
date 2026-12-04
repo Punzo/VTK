@@ -91,8 +91,9 @@ void vtkOpenXRManagerOpenGLGraphics::EnumerateDepthSwapchainImages(
 //------------------------------------------------------------------------------
 const std::vector<int64_t>& vtkOpenXRManagerOpenGLGraphics::GetSupportedColorFormats()
 {
-  const static std::vector<int64_t> supportedColorFormats = { GL_RGBA32F, GL_RGBA16F, GL_RGBA16,
-    GL_SRGB8_ALPHA8_EXT };
+  // In order of preference: VTK renders display-referred (sRGB) colors.
+  const static std::vector<int64_t> supportedColorFormats = { GL_SRGB8_ALPHA8_EXT, GL_RGBA32F,
+    GL_RGBA16F, GL_RGBA16 };
   return supportedColorFormats;
 }
 

@@ -61,7 +61,8 @@ public:
   ///@{
   /**
    * Return the list of GL formats supported by vtkOpenGLRenderWindow.
-   * The first in the list that is also supported by the runtime is picked.
+   * The first in the list that is also supported by the runtime is picked
+   * (color: sRGB first, VTK renders display-referred colors).
    */
   const std::vector<int64_t>& GetSupportedColorFormats() override;
   const std::vector<int64_t>& GetSupportedDepthFormats() override;

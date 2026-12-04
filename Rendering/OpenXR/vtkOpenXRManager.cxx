@@ -19,6 +19,7 @@
 #define XR_USE_GRAPHICS_API_OPENGL
 #include "vtkOpenXRPlatform.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include <iostream>
@@ -1578,8 +1579,25 @@ std::tuple<int64_t, int64_t> vtkOpenXRManager::SelectSwapchainPixelFormats()
     return *found;
   };
 
-  int64_t colorSwapchainFormat = selectPixelFormat(
-    swapchainFormats, this->GraphicsStrategy->GetSupportedColorFormats(), "color");
+  // Color: the first format of the application that the runtime supports. The
+  // runtime treats the color of a swapchain image as linear unless its format is
+  // sRGB; VTK renders display-referred colors, so the backend lists its sRGB
+  // format first (a runtime that prefers float formats, as Monado and WiVRn do,
+  // would show them gamma-encoded twice).
+  int64_t colorSwapchainFormat = -1;
+  for (int64_t format : this->GraphicsStrategy->GetSupportedColorFormats())
+  {
+    if (std::find(swapchainFormats.begin(), swapchainFormats.end(), format) !=
+      swapchainFormats.end())
+    {
+      colorSwapchainFormat = format;
+      break;
+    }
+  }
+  if (colorSwapchainFormat == -1)
+  {
+    vtkErrorWithObjectMacro(nullptr, << "No runtime swapchain color format in the list is supported.");
+  }
   int64_t depthSwapchainFormat = -1;
   if (this->OptionalExtensions.DepthExtensionSupported)
   {
