@@ -7,6 +7,8 @@
 #include "vtkVRRenderWindowInteractor.h"
 #include "vtkVector.h"
 
+#include <cmath>
+
 VTK_ABI_NAMESPACE_BEGIN
 vtkVRCamera::vtkVRCamera() = default;
 vtkVRCamera::~vtkVRCamera() = default;
@@ -160,8 +162,16 @@ void vtkVRCamera::SetCameraFromDeviceToWorldMatrix(vtkMatrix4x4* mat, double dis
   this->SetViewUp(ele[1], ele[5], ele[9]);
 
   // direction of projection is the third column of the matrix
-  // but we set it by setting the focal point
-  this->SetFocalPoint(
-    ele[3] - distance * ele[2], ele[7] - distance * ele[6], ele[11] - distance * ele[10]);
+  // but we set it by setting the focal point. The columns carry the scale
+  // of the matrix (the physical scale of a device to world matrix): the
+  // focal point is distance away, not distance times that scale.
+  double directionNorm = std::sqrt(ele[2] * ele[2] + ele[6] * ele[6] + ele[10] * ele[10]);
+  if (directionNorm <= 0.0)
+  {
+    directionNorm = 1.0;
+  }
+  const double focalDistance = distance / directionNorm;
+  this->SetFocalPoint(ele[3] - focalDistance * ele[2], ele[7] - focalDistance * ele[6],
+    ele[11] - focalDistance * ele[10]);
 }
 VTK_ABI_NAMESPACE_END
