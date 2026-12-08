@@ -892,8 +892,13 @@ bool vtkOpenXRManager::EndFrame()
       return ok;
     }
 
+    // The alpha of the image blends it with what is behind: the passthrough
+    // layer, the remoting background, or the world itself in the
+    // XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND mode (without the flag the
+    // compositor takes the layer as opaque: the world is not seen).
     layer.layerFlags = (this->OptionalExtensions.RemotingSupported || this->FBPassthroughActive ||
-                         this->EnvDepthActive)
+                         this->EnvDepthActive ||
+                         this->EnvironmentBlendMode == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND)
       ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT
       : 0;
 
