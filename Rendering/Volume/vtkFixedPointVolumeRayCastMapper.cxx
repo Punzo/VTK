@@ -435,47 +435,34 @@ struct vtkFixedPointVolumeRayCastMapperComputeGradientsFunctor
             {
               // Use a central difference method if possible,
               // otherwise use a forward or backward difference if
-              // we are on the edge
-              // Compute the X component
-              if (x < d)
+              // we are on the edge. A neighbor at the distance d is used only
+              // if it is in the volume: along an axis of fewer than 2 * d + 1
+              // voxels (e.g. a volume of 5 slices, d = 3), the forward
+              // difference of the first ones and the backward difference of
+              // the last ones read beyond the scalars.
+              for (int axis = 0; axis < 3; axis++)
               {
-                n[0] = 2.0 * ((float)*(cdptr) - (float)*(cdptr + d * xstep));
-              }
-              else if (x >= dim[0] - d)
-              {
-                n[0] = 2.0 * ((float)*(cdptr - d * xstep) - (float)*(cdptr));
-              }
-              else
-              {
-                n[0] = (float)*(cdptr - d * xstep) - (float)*(cdptr + d * xstep);
-              }
-
-              // Compute the Y component
-              if (y < d)
-              {
-                n[1] = 2.0 * ((float)*(cdptr) - (float)*(cdptr + d * ystep));
-              }
-              else if (y >= dim[1] - d)
-              {
-                n[1] = 2.0 * ((float)*(cdptr - d * ystep) - (float)*(cdptr));
-              }
-              else
-              {
-                n[1] = (float)*(cdptr - d * ystep) - (float)*(cdptr + d * ystep);
-              }
-
-              // Compute the Z component
-              if (z < d)
-              {
-                n[2] = 2.0 * ((float)*(cdptr) - (float)*(cdptr + d * zstep));
-              }
-              else if (z >= dim[2] - d)
-              {
-                n[2] = 2.0 * ((float)*(cdptr - d * zstep) - (float)*(cdptr));
-              }
-              else
-              {
-                n[2] = (float)*(cdptr - d * zstep) - (float)*(cdptr + d * zstep);
+                const int position = (axis == 0) ? x : ((axis == 1) ? y : z);
+                const vtkIdType step = (axis == 0) ? xstep : ((axis == 1) ? ystep : zstep);
+                const bool before = position - d >= 0;
+                const bool after = position + d < dim[axis];
+                if (before && after)
+                {
+                  n[axis] = (float)*(cdptr - d * step) - (float)*(cdptr + d * step);
+                }
+                else if (after)
+                {
+                  n[axis] = 2.0 * ((float)*(cdptr) - (float)*(cdptr + d * step));
+                }
+                else if (before)
+                {
+                  n[axis] = 2.0 * ((float)*(cdptr - d * step) - (float)*(cdptr));
+                }
+                else
+                {
+                  // no voxel at the distance d along this axis
+                  n[axis] = 0.0;
+                }
               }
 
               // Take care of the aspect ratio of the data
