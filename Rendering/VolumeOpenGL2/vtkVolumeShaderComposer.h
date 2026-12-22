@@ -403,7 +403,7 @@ inline std::string BaseInit(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* mappe
         \n  // From normalized device coordinates to eye coordinates.\
         \n  // in_projectionMatrix is inversed because of way VT\
         \n  // From eye coordinates to texture coordinates\
-        \n  rayOrigin = in_inverseTextureDatasetMatrix[0] *\
+        \n  rayOrigin = in_cellToPoint[0] * in_inverseTextureDatasetMatrix[0] *\
         \n              in_inverseVolumeMatrix[0] *\
         \n              in_inverseModelViewMatrix *\
         \n              in_inverseProjectionMatrix *\
@@ -3267,7 +3267,7 @@ inline std::string TerminationInit(
           \n  // Intersection with plane\
           \n  float t = intersectRayPlane(ip_vertexPos, rayDir);\
           \n  vec4 intersection = vec4(ip_vertexPos + t * rayDir, 1.0);\
-          \n  g_intersection = (in_inverseTextureDatasetMatrix[0] * intersection).xyz;\
+          \n  g_intersection = (in_cellToPoint[0] * in_inverseTextureDatasetMatrix[0] * intersection).xyz;\
           \n  vec4 intersDC = in_projectionMatrix * in_modelViewMatrix * in_volumeMatrix[0] * intersection;\
           \n  intersDC.xyz /= intersDC.w;\
           \n  vec4 intersWin = NDCToWindow(intersDC.x, intersDC.y, intersDC.z);\
@@ -3406,8 +3406,9 @@ inline std::string CroppingInit(
   }
 
   return std::string("\
-      \n  // Convert cropping region to texture space\
-      \n  mat4  datasetToTextureMat = in_inverseTextureDatasetMatrix[0];\
+      \n  // Convert cropping region to texture space (the space of g_dataPos,\
+      \n  // which includes the cell-to-point adjustment)\
+      \n  mat4  datasetToTextureMat = in_cellToPoint[0] * in_inverseTextureDatasetMatrix[0];\
       \n\
       \n  vec4 tempCrop = vec4(in_croppingPlanes[0], 0.0, 0.0, 1.0);\
       \n  tempCrop = datasetToTextureMat * tempCrop;\

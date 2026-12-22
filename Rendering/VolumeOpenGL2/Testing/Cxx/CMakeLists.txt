@@ -11,6 +11,7 @@ set (VolumeOpenGL2CxxTests
   TestGPURayCastIsosurface.cxx
   TestGPURayCastJittering.cxx
   TestGPURayCastModelTransformMatrix.cxx
+  TestGPURayCastCroppingPosition.cxx,NO_VALID
   TestGPURayCastMultiVolumeClipping.cxx
   TestGPURayCastSlicePlane.cxx
   TestGPURayCastSSAO.cxx
