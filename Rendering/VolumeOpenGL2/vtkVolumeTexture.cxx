@@ -253,8 +253,10 @@ void vtkVolumeTexture::CreateBlocks(unsigned int format, unsigned int internalFo
     this->ImageDataBlockMap[dataset] = block;
     this->ComputeBounds(block);
     this->UpdateTextureToDataMatrix(block);
+    // Each block has its own texture, of its own size: its texels are mapped
+    // with its own extent, not the full extent.
+    this->ComputeCellToPointMatrix(block, ext.GetData());
   }
-  this->ComputeCellToPointMatrix(this->FullExtent.GetData());
 
   // Format texture
   this->Texture->SetFormat(format);
@@ -577,6 +579,9 @@ bool vtkVolumeTexture::LoadTexture(int interpolation, VolumeBlock* volBlock)
 
   texture->Deactivate();
   this->UploadTime.Modified();
+
+  // The texture holds this block now: use its texel mapping.
+  this->ApplyBlockTextureMapping(volBlock);
 
   return success;
 }
@@ -1193,13 +1198,13 @@ void vtkVolumeTexture::UpdateTextureToDataMatrix(VolumeBlock* block)
 }
 
 //------------------------------------------------------------------------------
-void vtkVolumeTexture::ComputeCellToPointMatrix(int extents[6])
+void vtkVolumeTexture::ComputeCellToPointMatrix(VolumeBlock* block, const int extents[6])
 {
-  this->CellToPointMatrix->Identity();
-  this->AdjustedTexMin[0] = this->AdjustedTexMin[1] = this->AdjustedTexMin[2] = 0.0f;
-  this->AdjustedTexMin[3] = 1.0f;
-  this->AdjustedTexMax[0] = this->AdjustedTexMax[1] = this->AdjustedTexMax[2] = 1.0f;
-  this->AdjustedTexMax[3] = 1.0f;
+  block->CellToPoint->Identity();
+  block->TexMin[0] = block->TexMin[1] = block->TexMin[2] = 0.0f;
+  block->TexMin[3] = 1.0f;
+  block->TexMax[0] = block->TexMax[1] = block->TexMax[2] = 1.0f;
+  block->TexMax[3] = 1.0f;
 
   if (!this->IsCellData) // point data
   {
@@ -1222,18 +1227,29 @@ void vtkVolumeTexture::ComputeCellToPointMatrix(int extents[6])
     range[1] = (delta[1] - 0.5f) / delta[1] - min[1];
     range[2] = (delta[2] - 0.5f) / delta[2] - min[2];
 
-    this->CellToPointMatrix->SetElement(0, 0, range[0]); // Scale diag
-    this->CellToPointMatrix->SetElement(1, 1, range[1]);
-    this->CellToPointMatrix->SetElement(2, 2, range[2]);
-    this->CellToPointMatrix->SetElement(0, 3, min[0]); // t vector
-    this->CellToPointMatrix->SetElement(1, 3, min[1]);
-    this->CellToPointMatrix->SetElement(2, 3, min[2]);
+    block->CellToPoint->SetElement(0, 0, range[0]); // Scale diag
+    block->CellToPoint->SetElement(1, 1, range[1]);
+    block->CellToPoint->SetElement(2, 2, range[2]);
+    block->CellToPoint->SetElement(0, 3, min[0]); // t vector
+    block->CellToPoint->SetElement(1, 3, min[1]);
+    block->CellToPoint->SetElement(2, 3, min[2]);
 
     // Adjust limit coordinates for texture access.
     constexpr float zeros[4] = { 0.0f, 0.0f, 0.0f, 1.0f }; // GL tex min
     constexpr float ones[4] = { 1.0f, 1.0f, 1.0f, 1.0f };  // GL tex max
-    this->CellToPointMatrix->MultiplyPoint(zeros, this->AdjustedTexMin);
-    this->CellToPointMatrix->MultiplyPoint(ones, this->AdjustedTexMax);
+    block->CellToPoint->MultiplyPoint(zeros, block->TexMin);
+    block->CellToPoint->MultiplyPoint(ones, block->TexMax);
+  }
+}
+
+//------------------------------------------------------------------------------
+void vtkVolumeTexture::ApplyBlockTextureMapping(VolumeBlock* block)
+{
+  this->CellToPointMatrix->DeepCopy(block->CellToPoint);
+  for (int i = 0; i < 4; ++i)
+  {
+    this->AdjustedTexMin[i] = block->TexMin[i];
+    this->AdjustedTexMax[i] = block->TexMax[i];
   }
 }
 

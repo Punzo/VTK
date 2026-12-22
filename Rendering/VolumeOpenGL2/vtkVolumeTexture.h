@@ -117,6 +117,16 @@ public:
     double LoadedBoundsAA[6];
     double VolumeGeometry[24];
     int Extents[6];
+
+    /**
+     * Texture coordinate mapping of the block, from the size of its own
+     * texture: cell-to-point matrix and texture coordinate limits. The volume
+     * texture's CellToPointMatrix, AdjustedTexMin and AdjustedTexMax take
+     * these values when the block is loaded in the texture.
+     */
+    vtkNew<vtkMatrix4x4> CellToPoint;
+    float TexMin[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    float TexMax[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
   };
 
   vtkTypeMacro(vtkVolumeTexture, vtkObject);
@@ -263,7 +273,12 @@ private:
    *              0,        0,  range.z,  min.z
    *              0,        0,        0,    1.0
    */
-  void ComputeCellToPointMatrix(int extents[6]);
+  void ComputeCellToPointMatrix(VolumeBlock* block, const int extents[6]);
+
+  /**
+   * Make the texture coordinate mapping of a block the current one.
+   */
+  void ApplyBlockTextureMapping(VolumeBlock* block);
 
   ///@{
   /**
