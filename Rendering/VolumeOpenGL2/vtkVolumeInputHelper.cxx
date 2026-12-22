@@ -20,6 +20,8 @@
 #include "vtkVolumeProperty.h"
 #include "vtkVolumeTexture.h"
 
+#include <cmath>
+
 VTK_ABI_NAMESPACE_BEGIN
 vtkVolumeInputHelper::vtkVolumeInputHelper(vtkSmartPointer<vtkVolumeTexture> tex, vtkVolume* vol)
   : Texture(tex)
@@ -54,10 +56,42 @@ void vtkVolumeInputHelper::InitializeTransferFunction(vtkRenderer* ren, int inde
   this->InitializeTransfer = false;
 }
 
+void vtkVolumeInputHelper::UpdateDeviationLookup()
+{
+  // Largest deviation of the coarse bricks, in table coordinates: the
+  // shader maps values to [0, 1] over the scalar range of the texture.
+  double maximum = 0.0;
+  if (this->DeviationLookup)
+  {
+    const double width = static_cast<double>(this->Texture->ScalarRange[0][1]) -
+      static_cast<double>(this->Texture->ScalarRange[0][0]);
+    if (width > 0.0)
+    {
+      maximum = this->Texture->GetOutOfCoreMaximumDeviation() / width;
+    }
+  }
+  const int rows = maximum > 0.0 ? vtkVolumeInputHelper::DeviationRows : 1;
+  const double inverse = 1.0 / vtkOpenGLVolumeLookupTable::SmallestDeviation;
+  this->DeviationLookupParameters[0] = static_cast<float>(inverse);
+  this->DeviationLookupParameters[1] =
+    maximum > 0.0 ? static_cast<float>(1.0 / std::log1p(inverse * maximum)) : 0.0f;
+  this->DeviationLookupParameters[2] = static_cast<float>(rows);
+  if (this->OpacityTables->GetTable(0) && this->RGBTables->GetTable(0))
+  {
+    this->OpacityTables->GetTable(0)->SetDeviationRows(rows, maximum);
+    this->RGBTables->GetTable(0)->SetDeviationRows(rows, maximum);
+  }
+}
+
 void vtkVolumeInputHelper::UpdateTransferFunctions(
   vtkRenderer* ren, int blendMode, float samplingDist)
 {
   auto vol = this->Volume;
+  if (vol->GetProperty()->GetTransferFunctionMode() == vtkVolumeProperty::TF_1D &&
+    this->OpacityTables && this->RGBTables)
+  {
+    this->UpdateDeviationLookup();
+  }
   const int transferMode = vol->GetProperty()->GetTransferFunctionMode();
   const int numComp = this->Texture->GetLoadedScalars()->GetNumberOfComponents();
   switch (transferMode)
@@ -125,6 +159,11 @@ int vtkVolumeInputHelper::UpdateOpacityTransferFunction(
     scalarOpacity->AddPoint(componentRange[0], 0.0);
     scalarOpacity->AddPoint(componentRange[1], 0.5);
   }
+  if (lookupTableIndex == 0)
+  {
+    this->OpacityTableRange[0] = componentRange[0];
+    this->OpacityTableRange[1] = componentRange[1];
+  }
 
   int filterVal = volumeProperty->GetInterpolationType() == VTK_LINEAR_INTERPOLATION
     ? vtkTextureObject::Linear
@@ -178,6 +217,14 @@ int vtkVolumeInputHelper::UpdateColorTransferFunction(
   int filterVal = volumeProperty->GetInterpolationType() == VTK_LINEAR_INTERPOLATION
     ? vtkTextureObject::Linear
     : vtkTextureObject::Nearest;
+
+  // Colors of the deviation rows weighted by the opacity of the values.
+  if (component == 0)
+  {
+    this->RGBTables->GetTable(0)->SetDeviationOpacity(
+      this->DeviationLookup ? volumeProperty->GetScalarOpacity(0) : nullptr,
+      this->OpacityTableRange);
+  }
 
   this->RGBTables->GetTable(component)->Update(volumeProperty->GetRGBTransferFunction(component),
     componentRange, 0, 0, 0,

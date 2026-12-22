@@ -99,7 +99,23 @@ public:
    */
   std::string GradientCacheName;
 
+  /**
+   * Whether the opacity and color lookups use the deviations of the coarse
+   * bricks of out-of-core rendering (see
+   * vtkOpenGLVolumeLookupTable::SetDeviationRows); set by the mapper. With
+   * it, the tables have DeviationRows rows, and DeviationLookupParameters
+   * holds, for the shader, the parameters a and b of the position b *
+   * log(1 + a * deviation) of a deviation among the rows, from 0 (first row)
+   * to 1 (last), and the number of rows.
+   */
+  bool DeviationLookup = false;
+  static constexpr int DeviationRows = 64;
+  float DeviationLookupParameters[3] = { 0.0f, 0.0f, 1.0f };
+
 protected:
+  void UpdateDeviationLookup();
+  double OpacityTableRange[2] = { 0.0, 1.0 };
+
   void InitializeTransferFunction(vtkRenderer* ren, int index);
 
   void CreateTransferFunction1D(vtkRenderer* ren, int index);

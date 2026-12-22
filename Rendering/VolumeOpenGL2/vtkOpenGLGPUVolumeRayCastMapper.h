@@ -136,6 +136,159 @@ public:
    */
   void SetPartitions(unsigned short x, unsigned short y, unsigned short z);
 
+  enum OutOfCoreModes
+  {
+    OutOfCoreOff = 0,
+    OutOfCoreOn = 1,
+    OutOfCoreAuto = 2
+  };
+
+  ///@{
+  /**
+   * Out-of-core rendering, for volumes larger than the GPU memory. The image
+   * stays in CPU memory as a multi-resolution brick tree; each frame only the
+   * bricks needed for the view are drawn, at the resolution the screen can
+   * show, and bricks stay on the GPU within a memory budget of
+   * GetGPUMemoryInBytes() * MaxMemoryFraction (1 GiB * MaxMemoryFraction
+   * when the GPU memory is unknown). See vtkVolumeTexture.
+   *
+   * - OutOfCoreOff: never (default).
+   * - OutOfCoreOn: whenever the input is supported.
+   * - OutOfCoreAuto: when the input is supported and its texture would not fit
+   *   in the largest 3D texture of the GPU, or in the memory budget together
+   *   with the other volumes on the GPU (of all the views of the
+   *   application), or when the GPU refuses it. With unknown GPU memory, the
+   *   memory budget is not checked.
+   *
+   * Supported input: single-component point data of a vtkImageData, without
+   * mask, 2D transfer function Y-axis array or vtkMultiVolume. Composite
+   * blending skips bricks that the scalar opacity function makes fully
+   * transparent. Other blend modes draw all bricks; their results across
+   * brick borders are approximate, as in partitioned rendering.
+   *
+   * The brick tree is built in a worker thread when the data changes (1.5 to 4
+   * seconds per GiB on four cores): nothing is drawn until it is done.
+   *
+   * When a frame is drawn with coarser bricks than selected because some
+   * were not uploaded yet, or while the tree is built, the mapper invokes
+   * vtkCommand::UpdateDataEvent after rendering: schedule another render
+   * (do not render from the observer). It invokes it also during the render
+   * of another mapper, when the part of the GPU memory for this one changes.
+   */
+  vtkSetClampMacro(OutOfCoreMode, int, OutOfCoreOff, OutOfCoreAuto);
+  vtkGetMacro(OutOfCoreMode, int);
+  ///@}
+
+  ///@{
+  /**
+   * Voxels per brick and axis in out-of-core rendering. Default is 128.
+   */
+  vtkSetClampMacro(OutOfCoreBrickSize, int, 16, 1024);
+  vtkGetMacro(OutOfCoreBrickSize, int);
+  ///@}
+
+  ///@{
+  /**
+   * Bytes uploaded to the GPU per frame in out-of-core rendering; 0 for no
+   * limit. Default is 128 MiB.
+   */
+  vtkSetClampMacro(OutOfCoreUploadBytesPerFrame, vtkIdType, 0, VTK_ID_MAX);
+  vtkGetMacro(OutOfCoreUploadBytesPerFrame, vtkIdType);
+  ///@}
+
+  ///@{
+  /**
+   * Largest projected size of a voxel, in pixels, in out-of-core rendering.
+   * Larger values draw coarser bricks. It is multiplied by the image sample
+   * distance. Default is 1.
+   */
+  vtkSetClampMacro(OutOfCoreMaximumScreenSpaceError, double, 0.1, 1000.0);
+  vtkGetMacro(OutOfCoreMaximumScreenSpaceError, double);
+  ///@}
+
+  /**
+   * GPU memory in bytes used by out-of-core rendering and GetReductionRatio():
+   * MaxMemoryInBytes, or when MaxMemoryInBytes is 0, the memory the driver
+   * reports (vtkOpenGLRenderWindow::GetGPUMemoryInBytes(), and DXGI on
+   * Windows), read at the first render in a window. 0 when unknown or before
+   * the first render.
+   */
+  vtkIdType GetGPUMemoryInBytes();
+
+  /**
+   * Whether the last render used out-of-core rendering.
+   */
+  bool GetOutOfCoreActive();
+
+  /**
+   * Whether the last render drew coarser bricks than selected, because some
+   * were not uploaded yet, or nothing because the brick tree is being built.
+   */
+  bool GetOutOfCoreRefinementPending();
+
+  ///@{
+  /**
+   * Whether the brick tree is being built, and the fraction done (1 when not
+   * building), for progress feedback in applications.
+   */
+  bool GetOutOfCoreBuilding();
+  double GetOutOfCoreBuildProgress();
+  ///@}
+
+  /**
+   * Whether the brick tree could not be built, because it did not fit in the
+   * host memory: the volume is not drawn (or is drawn with the levels built
+   * before for another blend mode). It is built again when the data, the brick
+   * size or the blend mode changes.
+   */
+  bool GetOutOfCoreBuildFailed();
+
+  ///@{
+  /**
+   * Levels of the bricks drawn by the last render out of core, for feedback
+   * in applications (the resolution shown): 0 is the full resolution, level L
+   * has 2^L voxels of the input per voxel along the axes it reduces. The
+   * finest and the coarsest level drawn; -1 when the last render was not out
+   * of core or drew no brick. Zooming in draws finer levels
+   * (OutOfCoreMaximumScreenSpaceError).
+   */
+  int GetOutOfCoreFinestDrawnLevel();
+  int GetOutOfCoreCoarsestDrawnLevel();
+  ///@}
+
+  /**
+   * Whether the shader looks up the transfer functions of the coarse bricks
+   * of out-of-core rendering with their deviation (composite blending with
+   * 1D transfer functions; see vtkVolumeBrickPyramid).
+   */
+  bool GetOutOfCoreDeviationLookup();
+
+  /**
+   * Whether the maximum (or minimum) intensity projection of a volume drawn
+   * in blocks keeps, per pixel, the extremum over all the blocks a ray
+   * crosses, as rendering the volume in one block does.
+   *
+   * Each block ray casts its own segment of the ray. Blending the colors of
+   * the segments, as composite rendering does, is not a maximum: where two
+   * segments are bright, the over operator makes the pixel brighter than the
+   * color of the brightest sample. Instead the blocks are drawn into an
+   * offscreen buffer whose depth test keeps the fragment of the block with
+   * the largest (smallest) sample: the shader writes the sample to the
+   * fragment depth. The buffer is then blended over the scene once.
+   *
+   * Used for volumes drawn in blocks (out-of-core rendering and volumes
+   * larger than the largest texture), with one component or dependent
+   * components, outside of picking, render to image, depth peeling and the
+   * depth mask override, which keep blending the blocks.
+   */
+  bool GetExactBlockExtremum();
+
+  /**
+   * The volume texture of the first input, for out-of-core statistics.
+   * nullptr before the first render.
+   */
+  vtkVolumeTexture* GetVolumeTexture();
+
   /**
    *  Load the volume texture into GPU memory.  Actual loading occurs
    *  in vtkVolumeTexture::LoadVolume.  The mapper by default loads data
@@ -154,6 +307,11 @@ public:
 protected:
   vtkOpenGLGPUVolumeRayCastMapper();
   ~vtkOpenGLGPUVolumeRayCastMapper() override;
+
+  int OutOfCoreMode = OutOfCoreOff;
+  int OutOfCoreBrickSize = 128;
+  vtkIdType OutOfCoreUploadBytesPerFrame = vtkIdType(128) << 20;
+  double OutOfCoreMaximumScreenSpaceError = 1.0;
 
   vtkGenericOpenGLResourceFreeCallback* ResourceCallback;
 

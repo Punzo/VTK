@@ -65,6 +65,44 @@ public:
    */
   vtkGetMacro(TextureWidth, int);
 
+  ///@{
+  /**
+   * Rows for values known by their distribution, not by a single value: the
+   * coarse levels of out-of-core rendering hold the mean and the standard
+   * deviation of the voxels a voxel stands for (vtkVolumeBrickPyramid). A
+   * row holds the expected value of the transfer function over a normal
+   * distribution of the standard deviation of the row, in table coordinates
+   * (the table spans [0, 1]); row 0 is the transfer function itself, the
+   * last one that of maximumDeviation. The rows are spaced evenly in
+   * log(1 + deviation / SmallestDeviation): the step from a row to the next
+   * is the same fraction of the deviation for the noise and for a source
+   * thousands of times brighter.
+   * rows = 1 (default) for the transfer function only. Takes effect at the
+   * next Update(). Only the opacity and color tables use them.
+   */
+  void SetDeviationRows(int rows, double maximumDeviation);
+
+  /**
+   * Below it, less than a sample of the largest tables, deviations do not
+   * matter.
+   */
+  static constexpr double SmallestDeviation = 1.0 / 16384.0;
+  int GetDeviationRows() const { return this->DeviationRows; }
+  double GetMaximumDeviation() const { return this->MaximumDeviation; }
+  ///@}
+
+  /**
+   * Smooths n values with a normal kernel of standard deviation sigma, in
+   * samples; values beyond the ends are the end values, as the table
+   * textures clamp to their edges. In place is not supported. Exact, for
+   * values interpolated linearly between the samples, for sigma up to 8
+   * samples (a sigma below one sample counts too); beyond, computed on blocks
+   * of samples, in a time independent of sigma: the error is a few
+   * thousandths of the range of the values, and a few percent of the result
+   * where it is small (4 sigma from the first value above 0).
+   */
+  static void GaussianSmooth(const double* in, double* out, int n, double sigma);
+
 protected:
   vtkOpenGLVolumeLookupTable() = default;
   ~vtkOpenGLVolumeLookupTable() override;
@@ -75,7 +113,16 @@ protected:
   int NumberOfColorComponents = 1;
   int TextureWidth = 1024;
   int TextureHeight = 1;
+  int DeviationRows = 1;
+  double MaximumDeviation = 0.0;
+  int LastDeviationRows = 1;
+  double LastMaximumDeviation = 0.0;
   vtkTextureObject* TextureObject = nullptr;
+
+  /**
+   * Standard deviation of a row (see SetDeviationRows), in table samples.
+   */
+  double GetRowDeviation(int row) const;
   vtkTimeStamp BuildTime;
 
   /**

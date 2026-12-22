@@ -41,4 +41,5 @@ TEST_DEPENDS
   VTK::InteractionWidgets
   VTK::TestingCore
   VTK::TestingRendering
+  VTK::glad
 INCLUDE_MARSHAL

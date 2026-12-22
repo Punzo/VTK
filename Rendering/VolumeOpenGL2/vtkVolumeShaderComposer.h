@@ -174,6 +174,13 @@ inline std::string BaseDeclarationFragment(vtkRenderer* vtkNotUsed(ren), vtkVolu
   {
     toShaderStr << "uniform sampler2D in_noiseSampler;\n";
   }
+  if (glMapper->GetOutOfCoreDeviationLookup())
+  {
+    // Row of the transfer function tables for the deviation of the current
+    // sample (see ShadingSingleInput).
+    toShaderStr << "uniform vec3 in_deviationLookup;\n"
+                   "float g_deviationRow = 0.0;\n";
+  }
 
   // For multiple inputs (numInputs > 1), an additional transformation is
   // needed for the bounding-box.
@@ -238,7 +245,8 @@ inline std::string BaseDeclarationFragment(vtkRenderer* vtkNotUsed(ren), vtkVolu
                  "\n"
                  "// Sample distance\n"
                  "uniform float in_sampleDistance;\n"
-                 "uniform vec3 in_rayGridOrigin;\n"
+                 "uniform vec3 in_rayGridBox[2];\n"
+                 "uniform mat4 in_rayGridDataToBox;\n"
                  "\n"
                  "// Scales\n"
                  "uniform vec2 in_windowLowerLeftCorner;\n"
@@ -257,6 +265,7 @@ inline std::string BaseDeclarationFragment(vtkRenderer* vtkNotUsed(ren), vtkVolu
                  "vec3 g_rayJitter = vec3(0.0);\n"
                  "bool g_rayGridAligned = false;\n"
                  "float g_rayGridPhase = 0.0;\n"
+                 "vec3 g_rayGridAnchor = vec3(0.0);\n"
                  "vec3 g_rayGridDirection = vec3(0.0);\n"
                  "\n"
                  "uniform vec2 in_averageIPRange;\n";
@@ -386,6 +395,22 @@ uniform float in_volumetricScatteringBlending;
 }
 
 //--------------------------------------------------------------------------
+// Whether the rays of a volume drawn in blocks share one sample grid (see
+// BaseInit): a single input drawn in several blocks, outside the second pass
+// of the depth pass, where the ray start is a depth. A volume drawn as one
+// block keeps one sample one step after its entry face.
+inline bool RayGridAligned(vtkOpenGLGPUVolumeRayCastMapper* glMapper,
+  vtkOpenGLGPUVolumeRayCastMapper::VolumeInputMap& inputs)
+{
+  if (inputs.size() != 1 || !inputs.begin()->second.Texture ||
+    !inputs.begin()->second.Texture->GetDrawnInBlocks())
+  {
+    return false;
+  }
+  return !(glMapper->GetCurrentPass() != vtkOpenGLGPUVolumeRayCastMapper::DepthPass &&
+    glMapper->GetUseDepthPass() && glMapper->GetBlendMode() == vtkVolumeMapper::COMPOSITE_BLEND);
+}
+
 inline std::string BaseInit(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* mapper,
   vtkOpenGLGPUVolumeRayCastMapper::VolumeInputMap& inputs, bool defaultLighting)
 {
@@ -464,18 +489,32 @@ inline std::string BaseInit(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* mappe
         \n    g_rayJitter = g_dirStep;\
         \n";
     }
-    if (numInputs == 1 && !(glMapper->GetCurrentPass() != vtkOpenGLGPUVolumeRayCastMapper::DepthPass &&
-                             glMapper->GetUseDepthPass() &&
-                             glMapper->GetBlendMode() == vtkVolumeMapper::COMPOSITE_BLEND))
+    if (RayGridAligned(glMapper, inputs))
     {
-      // Samples on one grid along each ray, t = (k + jitter) * step from a
-      // fixed point, instead of one step after the entry point: the samples
-      // do not depend on where the ray enters the drawn geometry. Each grid
-      // point is sampled by exactly one block of a partitioned or out-of-core
-      // volume (entry excluded, exit included), with no gap and no double
-      // sample at block faces.
+      // A volume drawn in blocks (partitions, streaming, out-of-core bricks):
+      // the first sample of a block is not one step after the entry face of
+      // the block, but on the grid of samples of the ray through the whole
+      // volume, t = (k + jitter) * step from where the ray enters the whole
+      // dataset box. Each grid point is sampled by exactly one block (entry
+      // excluded, exit included), with no gap and no double sample at block
+      // faces, and the samples are those of the same volume drawn as one
+      // block. The box entry is computed in box coordinates (structured
+      // indices for images), where the box is axis aligned.
       shaderStr << "\
-        \n  float entryStep = dot(ip_vertexPos.xyz - in_rayGridOrigin, rayDir) / in_sampleDistance;\
+        \n  vec3 gridPos = (in_rayGridDataToBox * vec4(ip_vertexPos.xyz, 1.0)).xyz;\
+        \n  vec3 gridDir = (in_rayGridDataToBox * vec4(rayDir, 0.0)).xyz;\
+        \n  gridDir += vec3(equal(gridDir, vec3(0.0))) * 1e-30;\
+        \n  vec3 gridLo = (in_rayGridBox[0] - gridPos) / gridDir;\
+        \n  vec3 gridHi = (in_rayGridBox[1] - gridPos) / gridDir;\
+        \n  vec3 gridNear = min(gridLo, gridHi);\
+        \n  float boxEntry = max(max(gridNear.x, gridNear.y), gridNear.z);\
+        \n  g_rayGridAnchor = ip_vertexPos.xyz + boxEntry * rayDir;\
+        \n  float entryStep = -boxEntry / in_sampleDistance;\
+        \n  // a block entered where the volume is: as a single block\
+        \n  if (abs(entryStep) < 1e-3)\
+        \n  {\
+        \n    entryStep = 0.0;\
+        \n  }\
         \n  g_rayJitter = g_dirStep * (1.0 - fract(entryStep - jitterValue));\
         \n  g_rayGridAligned = true;\
         \n  g_rayGridPhase = jitterValue;\
@@ -1811,21 +1850,27 @@ inline std::string ComputeColorUniforms(vtkOpenGLGPUVolumeRayCastMapper::VolumeI
 }
 
 //--------------------------------------------------------------------------
-inline std::string ComputeColorDeclaration(vtkRenderer* vtkNotUsed(ren),
-  vtkVolumeMapper* vtkNotUsed(mapper), vtkVolume* vtkNotUsed(vol), int noOfComponents,
-  int independentComponents, std::map<int, std::string> colorTableMap)
+inline std::string ComputeColorDeclaration(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* mapper,
+  vtkVolume* vtkNotUsed(vol), int noOfComponents, int independentComponents,
+  std::map<int, std::string> colorTableMap)
 {
   std::ostringstream ss;
 
   std::string shaderStr = ss.str();
   if (noOfComponents == 1)
   {
+    // the row of the deviation of the sample for coarse out-of-core bricks
+    const std::string row =
+      vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(mapper)->GetOutOfCoreDeviationLookup()
+      ? "g_deviationRow"
+      : "0.0";
     shaderStr += std::string("\
           \nvec4 computeColor(vec4 scalar, float opacity)\
           \n  {\
           \n  return clamp(computeLighting(vec4(texture2D(" +
       colorTableMap[0] + ",\
-          \n                         vec2(scalar.w, 0.0)).xyz, opacity), 0, 0.0), 0.0, 1.0);\
+          \n                         vec2(scalar.w, " +
+      row + ")).xyz, opacity), 0, 0.0), 0.0, 1.0);\
           \n  }");
     return shaderStr;
   }
@@ -2015,9 +2060,9 @@ inline std::string ComputeGradientOpacityMulti1DDecl(
 }
 
 //--------------------------------------------------------------------------
-inline std::string ComputeOpacityDeclaration(vtkRenderer* vtkNotUsed(ren),
-  vtkVolumeMapper* vtkNotUsed(mapper), vtkVolume* vtkNotUsed(vol), int noOfComponents,
-  int independentComponents, std::map<int, std::string> opacityTableMap)
+inline std::string ComputeOpacityDeclaration(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* mapper,
+  vtkVolume* vtkNotUsed(vol), int noOfComponents, int independentComponents,
+  std::map<int, std::string> opacityTableMap)
 {
   std::ostringstream ss;
   ss << "uniform sampler2D " << ArrayBaseName(opacityTableMap[0]) << "[" << noOfComponents
@@ -2062,11 +2107,16 @@ inline std::string ComputeOpacityDeclaration(vtkRenderer* vtkNotUsed(ren),
   }
   else
   {
+    // the row of the deviation of the sample for coarse out-of-core bricks
+    const std::string row =
+      vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(mapper)->GetOutOfCoreDeviationLookup()
+      ? "g_deviationRow"
+      : "0";
     shaderStr += std::string("\
         \nfloat computeOpacity(vec4 scalar)\
         \n{\
         \n  return texture2D(" +
-      opacityTableMap[0] + ", vec2(scalar.w, 0)).r;\
+      opacityTableMap[0] + ", vec2(scalar.w, " + row + ")).r;\
         \n}");
     return shaderStr;
   }
@@ -2743,6 +2793,21 @@ inline std::string ShadingSingleInput(vtkRenderer* vtkNotUsed(ren), vtkVolumeMap
   // simulate old intensity textures
   if (noOfComponents == 1)
   {
+    if (glMapper->GetOutOfCoreDeviationLookup())
+    {
+      // Coarse out-of-core bricks hold the standard deviation of the voxels a
+      // voxel stands for in their second component (0 in one-component
+      // bricks): its row of the transfer function tables, rows spaced in the
+      // logarithm of the deviation (see
+      // vtkOpenGLVolumeLookupTable::SetDeviationRows). The scale maps
+      // differences of values to table coordinates.
+      shaderStr += std::string("\
+        \n      float deviation = max(scalar.g * in_volume_scale[0].r, 0.0);\
+        \n      float deviationRow = min(in_deviationLookup.y *\
+        \n        log(1.0 + in_deviationLookup.x * deviation), 1.0);\
+        \n      g_deviationRow = (0.5 + deviationRow * (in_deviationLookup.z - 1.0)) /\
+        \n        in_deviationLookup.z;");
+    }
     shaderStr += std::string("\
         \n      scalar.r = scalar.r * in_volume_scale[0].r + in_volume_bias[0].r;\
         \n      scalar = vec4(scalar.r);");
@@ -3173,11 +3238,25 @@ inline std::string ShadingExit(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* ma
     }
     else
     {
-      return std::string("\
+      std::string shaderStr("\
          \n  g_srcColor = computeColor(l_maxValue,\
          \n                            computeOpacity(l_maxValue));\
          \n  g_fragColor.rgb = g_srcColor.rgb * g_srcColor.a;\
          \n  g_fragColor.a = g_srcColor.a;");
+      if (glMapper->GetExactBlockExtremum())
+      {
+        // The depth test of the offscreen buffer keeps the block with the
+        // largest sample along the ray: write the sample to the depth.
+        // Samples beyond [0, 1] look up the same transfer function entry as
+        // 0 or 1. A block without a valid sample does not draw.
+        shaderStr += std::string("\
+         \n  if (l_firstValue)\
+         \n  {\
+         \n    discard;\
+         \n  }\
+         \n  gl_FragDepth = clamp(l_maxValue.w, 0.0, 1.0);");
+      }
+      return shaderStr;
     }
   }
   else if (mapper->GetBlendMode() == vtkVolumeMapper::MINIMUM_INTENSITY_BLEND)
@@ -3198,11 +3277,22 @@ inline std::string ShadingExit(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* ma
     }
     else
     {
-      return std::string("\
+      std::string shaderStr("\
           \n  g_srcColor = computeColor(l_minValue,\
           \n                            computeOpacity(l_minValue));\
           \n  g_fragColor.rgb = g_srcColor.rgb * g_srcColor.a;\
           \n  g_fragColor.a = g_srcColor.a;");
+      if (glMapper->GetExactBlockExtremum())
+      {
+        // As for the maximum, the depth test keeps the smallest sample.
+        shaderStr += std::string("\
+          \n  if (l_firstValue)\
+          \n  {\
+          \n    discard;\
+          \n  }\
+          \n  gl_FragDepth = clamp(l_minValue.w, 0.0, 1.0);");
+      }
+      return shaderStr;
     }
   }
   else if (mapper->GetBlendMode() == vtkVolumeMapper::AVERAGE_INTENSITY_BLEND)
@@ -3584,7 +3674,7 @@ inline std::string ClippingDeclarationFragment(
       \n    return g_rayJitter;\
       \n  }\
       \n  vec3 startData = (in_inverseVolumeMatrix[0] * vec4(startWorld, 1.0)).xyz;\
-      \n  float startStep = dot(startData - in_rayGridOrigin, g_rayGridDirection) /\
+      \n  float startStep = dot(startData - g_rayGridAnchor, g_rayGridDirection) /\
       \n    in_sampleDistance;\
       \n  return g_dirStep * (1.0 - fract(startStep - g_rayGridPhase));\
       \n}\

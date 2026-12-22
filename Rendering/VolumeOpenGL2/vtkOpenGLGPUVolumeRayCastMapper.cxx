@@ -5,6 +5,7 @@
 
 #include <vtk_glad.h>
 
+#include "vtkVolumeBrickPyramid.h"
 #include "vtkVolumeShaderComposer.h"
 #include "vtkVolumeStateRAII.h"
 
@@ -30,6 +31,8 @@
 #include <vtkDataArray.h>
 #include <vtkDensifyPolyData.h>
 #include <vtkFloatArray.h>
+#include <vtkGPUInfo.h>
+#include <vtkGPUInfoList.h>
 #include <vtkImageData.h>
 #include <vtkLight.h>
 #include <vtkLightCollection.h>
@@ -48,6 +51,7 @@
 #include <vtkOpenGLShaderCache.h>
 #include <vtkOpenGLShaderProperty.h>
 #include <vtkOpenGLVertexArrayObject.h>
+#include <vtkPiecewiseFunction.h>
 #include <vtkPixelBufferObject.h>
 #include <vtkPixelExtent.h>
 #include <vtkPixelTransfer.h>
@@ -68,6 +72,7 @@
 #include <vtkTransform.h>
 #include <vtkUnsignedCharArray.h>
 #include <vtkUnsignedIntArray.h>
+#include <vtkWeakPointer.h>
 
 #include <vtkVolumeInputHelper.h>
 
@@ -84,11 +89,16 @@
 #include <vtkVolumeTexture.h>
 
 // C/C++ includes
+#include <algorithm>
 #include <cassert>
+#include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <iostream>
 
@@ -317,6 +327,45 @@ public:
 
   void RenderSingleInput(vtkRenderer* ren, vtkOpenGLCamera* cam, vtkShaderProgram* prog);
 
+  /**
+   * GPU memory in bytes for out-of-core decisions: MaxMemoryInBytes, or when
+   * it is 0, the memory the driver of the render window reports (queried
+   * once per window), or 0 if unknown.
+   */
+  vtkIdType GetGPUMemory(vtkRenderer* ren);
+  vtkWeakPointer<vtkRenderWindow> GPUMemoryWindow;
+  vtkIdType DetectedGPUMemory = 0;
+
+  /**
+   * The size of the volume the GPU had no memory for in-core, with the memory
+   * set or detected then (OutOfCoreAuto).
+   */
+  size_t InCoreRefusedBytes = 0;
+  vtkIdType InCoreRefusedMemory = 0;
+
+  /**
+   * Whether to render an input out of core (see OutOfCoreMode).
+   */
+  bool ShouldUseOutOfCore(vtkRenderer* ren, vtkDataSet* input, vtkDataArray* scalars,
+    vtkVolumeProperty* property, vtkVolumeTexture* texture);
+
+  /**
+   * Whether the mapper can render an input out of core.
+   */
+  bool IsOutOfCorePossible(vtkDataSet* input, vtkDataArray* scalars, vtkVolumeProperty* property);
+
+  /**
+   * Bytes of the texture of a single-component image rendered in-core.
+   */
+  static size_t GetTextureBytes(vtkImageData* image, vtkDataArray* scalars);
+
+  /**
+   * Visibility test of out-of-core bricks from the scalar opacity function.
+   * Empty when it cannot be decided from the range of values.
+   */
+  std::function<bool(double, double)> MakeOutOfCoreVisibility(
+    vtkVolume* vol, vtkVolumeTexture* volumeTex);
+
   void RenderMultipleInputs(vtkRenderer* ren, vtkOpenGLCamera* cam, vtkShaderProgram* prog);
 
   ///@{
@@ -379,7 +428,7 @@ public:
    * \sa vtkOpenGLRenderPass vtkOpenGLFramebufferObject
    */
   void BeginImageSample(vtkRenderer* ren);
-  bool InitializeImageSampleFBO(vtkRenderer* ren);
+  bool InitializeImageSampleFBO(vtkRenderer* ren, bool withDepth);
   void EndImageSample(vtkRenderer* ren);
   size_t GetNumImageSampleDrawBuffers(vtkVolume* vol);
   ///@}
@@ -474,6 +523,23 @@ public:
   bool IsPicking;
 
   bool NeedToInitializeResources;
+  // Shader variants of out-of-core rendering, as built and as needed:
+  // samples on one grid for a volume drawn in blocks, and transfer function
+  // lookups of the deviation of coarse bricks.
+  bool ShaderDrawnInBlocks = false;
+  bool ShaderDeviationLookup = false;
+  bool DeviationLookup = false;
+  bool DrawnInBlocks() const;
+  // Maximum or minimum intensity projection of a volume drawn in blocks,
+  // exact across blocks (see GetExactBlockExtremum()).
+  bool ShaderExactExtremum = false;
+  bool ExactExtremum() const;
+  // Whether this frame draws the volume into ImageSampleFBO: for an image
+  // sample distance other than 1, or for the exact extremum.
+  bool ImageSampleFBOActive = false;
+  // GL state that BeginImageSample changes for the exact extremum and
+  // EndImageSample restores.
+  int ExactExtremumDepthFunc = 0;
   bool PreserveViewport;
   bool PreserveGLState;
   bool DepthMaskOverride;
@@ -492,6 +558,8 @@ public:
   vtkTextureObject* DPColorTextureObject;
 
   vtkOpenGLFramebufferObject* ImageSampleFBO = nullptr;
+  // Whether ImageSampleFBO has a depth attachment.
+  bool ImageSampleFBODepth = false;
   std::vector<vtkSmartPointer<vtkTextureObject>> ImageSampleTexture;
   std::vector<std::string> ImageSampleTexNames;
   vtkShaderProgram* ImageSampleProg = nullptr;
@@ -1684,21 +1752,66 @@ void vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::BeginImageSample(vtkRenderer*
     this->RebuildImageSampleProg = true;
   }
 
-  float const xySampleDist = this->Parent->ImageSampleDistance;
-  if (xySampleDist != 1.f && this->InitializeImageSampleFBO(ren))
+  // The exact extremum of a volume drawn in blocks needs the depth buffer of
+  // ImageSampleFBO, at any image sample distance.
+  const bool exactExtremum = this->ShaderExactExtremum;
+  if (exactExtremum && this->ImageSampleFBO && !this->ImageSampleFBODepth)
   {
-    this->ImageSampleFBO->GetContext()->GetState()->PushDrawFramebufferBinding();
+    this->ReleaseImageSampleGraphicsResources(ren->GetRenderWindow());
+  }
+
+  float const xySampleDist = this->Parent->ImageSampleDistance;
+  this->ImageSampleFBOActive =
+    (xySampleDist != 1.f || exactExtremum) && this->InitializeImageSampleFBO(ren, exactExtremum);
+  if (this->ImageSampleFBOActive)
+  {
+    vtkOpenGLState* ostate = this->ImageSampleFBO->GetContext()->GetState();
+    ostate->PushDrawFramebufferBinding();
     this->ImageSampleFBO->Bind(GL_DRAW_FRAMEBUFFER);
     this->ImageSampleFBO->ActivateDrawBuffers(
       static_cast<unsigned int>(this->NumImageSampleDrawBuffers));
 
-    this->ImageSampleFBO->GetContext()->GetState()->vtkglClearColor(0.0, 0.0, 0.0, 0.0);
-    this->ImageSampleFBO->GetContext()->GetState()->vtkglClear(GL_COLOR_BUFFER_BIT);
+    ostate->vtkglClearColor(0.0, 0.0, 0.0, 0.0);
+    ostate->vtkglClear(GL_COLOR_BUFFER_BIT);
+
+    // The depth holds the sample of the block drawn so far: start below
+    // every sample for the maximum, above for the minimum. A block replaces
+    // the color when its sample is larger (smaller) or equal: blocks are
+    // drawn back to front, so on a tie the front block wins, as the first
+    // sample along the ray wins in a volume drawn in one block. Other frames
+    // that draw into the buffer once it has a depth attachment clear it to
+    // the far plane: the depth test of their proxy geometry passes, as
+    // without a depth attachment, instead of testing against the samples of
+    // an earlier frame.
+    const bool maximum =
+      exactExtremum && this->Parent->GetBlendMode() == vtkVolumeMapper::MAXIMUM_INTENSITY_BLEND;
+    if (this->ImageSampleFBODepth)
+    {
+      double clearDepth = 1.;
+      ostate->vtkglGetDoublev(GL_DEPTH_CLEAR_VALUE, &clearDepth);
+      unsigned char depthMask = GL_FALSE;
+      ostate->vtkglGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
+      ostate->vtkglClearDepth(maximum ? 0. : 1.);
+      ostate->vtkglDepthMask(GL_TRUE);
+      ostate->vtkglClear(GL_DEPTH_BUFFER_BIT);
+      ostate->vtkglClearDepth(clearDepth);
+      ostate->vtkglDepthMask(depthMask);
+    }
+
+    if (exactExtremum)
+    {
+      ostate->vtkglDepthMask(GL_TRUE);
+      ostate->vtkglGetIntegerv(GL_DEPTH_FUNC, &this->ExactExtremumDepthFunc);
+      ostate->vtkglDepthFunc(maximum ? GL_GEQUAL : GL_LEQUAL);
+      ostate->vtkglEnable(GL_DEPTH_TEST);
+      ostate->vtkglDisable(GL_BLEND);
+    }
   }
 }
 
 //------------------------------------------------------------------------------
-bool vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::InitializeImageSampleFBO(vtkRenderer* ren)
+bool vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::InitializeImageSampleFBO(
+  vtkRenderer* ren, bool withDepth)
 {
   // Set the FBO viewport size. These are used in the shader to normalize the
   // fragment coordinate, the normalized coordinate is used to fetch the depth
@@ -1747,6 +1860,13 @@ bool vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::InitializeImageSampleFBO(vtkR
     {
       this->ImageSampleFBO->AddColorAttachment(i, this->ImageSampleTexture[i]);
     }
+    if (withDepth)
+    {
+      // Floating point depth when available: the depth test compares the
+      // samples of the blocks (see GetExactBlockExtremum()).
+      this->ImageSampleFBO->AddDepthAttachment();
+      this->ImageSampleFBODepth = true;
+    }
 
     // Verify completeness
     const int complete = this->ImageSampleFBO->CheckFrameBufferStatus(GL_FRAMEBUFFER);
@@ -1781,8 +1901,15 @@ bool vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::InitializeImageSampleFBO(vtkR
 //------------------------------------------------------------------------------
 void vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::EndImageSample(vtkRenderer* ren)
 {
-  if (this->Parent->ImageSampleDistance != 1.f)
+  if (this->ImageSampleFBOActive)
   {
+    this->ImageSampleFBOActive = false;
+    if (this->ShaderExactExtremum)
+    {
+      vtkOpenGLState* ostate = this->ImageSampleFBO->GetContext()->GetState();
+      ostate->vtkglDepthFunc(static_cast<unsigned int>(this->ExactExtremumDepthFunc));
+      ostate->vtkglDepthMask(GL_FALSE);
+    }
     this->ImageSampleFBO->DeactivateDrawBuffers();
     if (this->RenderPassAttached)
     {
@@ -2163,6 +2290,7 @@ void vtkOpenGLGPUVolumeRayCastMapper::vtkInternal ::ReleaseImageSampleGraphicsRe
       this->ImageSampleFBO->Delete();
       this->ImageSampleFBO = nullptr;
     }
+    this->ImageSampleFBODepth = false;
 
     for (auto& tex : this->ImageSampleTexture)
     {
@@ -2217,6 +2345,11 @@ void vtkOpenGLGPUVolumeRayCastMapper::PrintSelf(ostream& os, vtkIndent indent)
 
   os << indent << "ReductionFactor: " << this->ReductionFactor << "\n";
   os << indent << "CurrentPass: " << this->CurrentPass << "\n";
+  os << indent << "OutOfCoreMode: " << this->OutOfCoreMode << "\n";
+  os << indent << "OutOfCoreBrickSize: " << this->OutOfCoreBrickSize << "\n";
+  os << indent << "OutOfCoreUploadBytesPerFrame: " << this->OutOfCoreUploadBytesPerFrame << "\n";
+  os << indent << "OutOfCoreMaximumScreenSpaceError: " << this->OutOfCoreMaximumScreenSpaceError
+     << "\n";
 }
 
 void vtkOpenGLGPUVolumeRayCastMapper::SetSharedDepthTexture(vtkTextureObject* nt)
@@ -2276,6 +2409,7 @@ void vtkOpenGLGPUVolumeRayCastMapper::ReleaseGraphicsResources(vtkWindow* window
   }
 
   this->Impl->DeleteBufferObjects();
+  this->Impl->InCoreRefusedBytes = 0;
 
   for (auto& input : this->AssembledInputs)
   {
@@ -2866,6 +3000,44 @@ void vtkOpenGLGPUVolumeRayCastMapper::BuildShader(vtkRenderer* ren)
   geometryShader->Delete();
 
   this->Impl->ShaderBuildTime.Modified();
+  this->Impl->ShaderDrawnInBlocks = this->Impl->DrawnInBlocks();
+  this->Impl->ShaderDeviationLookup = this->Impl->DeviationLookup;
+  this->Impl->ShaderExactExtremum = this->Impl->ExactExtremum();
+}
+
+//------------------------------------------------------------------------------
+bool vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::DrawnInBlocks() const
+{
+  return !this->MultiVolume && this->Parent->AssembledInputs.size() == 1 &&
+    this->Parent->AssembledInputs.begin()->second.Texture &&
+    this->Parent->AssembledInputs.begin()->second.Texture->GetDrawnInBlocks();
+}
+
+//------------------------------------------------------------------------------
+bool vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::ExactExtremum() const
+{
+  const int blendMode = this->Parent->GetBlendMode();
+  if ((blendMode != vtkVolumeMapper::MAXIMUM_INTENSITY_BLEND &&
+        blendMode != vtkVolumeMapper::MINIMUM_INTENSITY_BLEND) ||
+    !this->DrawnInBlocks())
+  {
+    return false;
+  }
+  // Picking writes ids, render to image writes its own buffers, render passes
+  // (depth peeling) and the GL state overrides of the property keys compose
+  // the volume with the scene themselves: they keep blending the blocks.
+  if (this->IsPicking || this->Parent->RenderToImage || this->RenderPassAttached ||
+    this->DepthMaskOverride || this->PreserveGLState)
+  {
+    return false;
+  }
+  // Independent components keep one extremum per component: the depth test
+  // selects one block per pixel, for all components.
+  const auto& input = this->Parent->AssembledInputs.begin()->second;
+  vtkDataArray* scalars = input.Texture->GetLoadedScalars();
+  return input.Volume && scalars &&
+    (scalars->GetNumberOfComponents() == 1 ||
+      !input.Volume->GetProperty()->GetIndependentComponents());
 }
 
 //------------------------------------------------------------------------------
@@ -3052,22 +3224,98 @@ bool vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::UpdateInputs(vtkRenderer* ren
       this->Parent->ScalarMode, this->Parent->ArrayAccessMode, this->Parent->ArrayId,
       this->Parent->ArrayName, this->Parent->CellFlag);
 
-    if (this->NeedToInitializeResources || (input->GetMTime() > it->second.Texture->UploadTime) ||
+    // Out-of-core rendering: decided per render, since the memory budget and
+    // the mode can change. Switching mode or brick size reloads the volume.
+    vtkVolumeTexture* currentTex = it->second.Texture.GetPointer();
+    // Unknown GPU memory: 1 GiB, a budget the GPUs that run OpenGL 3.2 are
+    // expected to hold; set MaxMemoryInBytes when the memory is known.
+    const vtkIdType memory = this->GetGPUMemory(ren);
+    currentTex->SetOutOfCoreMemoryBudget(
+      static_cast<size_t>((memory > 0 ? memory : vtkIdType(1) << 30) *
+        static_cast<double>(this->Parent->GetMaxMemoryFraction())));
+    // The volumes share the memory: when it has to give some back, this one is
+    // rendered again as during the refinement.
+    currentTex->SetOutOfCoreRenderRequest(
+      [mapper = vtkWeakPointer<vtkOpenGLGPUVolumeRayCastMapper>(this->Parent)]()
+      {
+        if (mapper)
+        {
+          mapper->InvokeEvent(vtkCommand::UpdateDataEvent, nullptr);
+        }
+      });
+    bool outOfCore =
+      !this->MultiVolume && this->ShouldUseOutOfCore(ren, input, scalars, property, currentTex);
+    const bool outOfCoreChanged = currentTex->GetOutOfCore() != outOfCore ||
+      currentTex->GetOutOfCoreActive() != outOfCore ||
+      (outOfCore && currentTex->GetOutOfCoreBrickSize() != this->Parent->OutOfCoreBrickSize);
+    currentTex->SetOutOfCore(outOfCore);
+    // Coarse levels for the blend mode: the extremes for intensity
+    // projections, otherwise the mean and the standard deviation, whose
+    // transfer function lookup in composite blending is that of the
+    // distribution of the voxels a coarse voxel stands for.
+    const int blendMode = this->Parent->GetBlendMode();
+    it->second.DeviationLookup = outOfCore && blendMode == vtkVolumeMapper::COMPOSITE_BLEND &&
+      property->GetTransferFunctionMode() == vtkVolumeProperty::TF_1D;
+    this->DeviationLookup = it->second.DeviationLookup;
+    auto prepareOutOfCore = [&]()
+    {
+      currentTex->SetOutOfCoreReduction(blendMode == vtkVolumeMapper::MAXIMUM_INTENSITY_BLEND
+          ? vtkVolumeBrickPyramid::Maximum
+          : (blendMode == vtkVolumeMapper::MINIMUM_INTENSITY_BLEND
+                ? vtkVolumeBrickPyramid::Minimum
+                : vtkVolumeBrickPyramid::MeanAndDeviation));
+      currentTex->SetOutOfCoreBrickSize(this->Parent->OutOfCoreBrickSize);
+      currentTex->SetOutOfCoreUploadBytesPerFrame(
+        static_cast<size_t>(this->Parent->OutOfCoreUploadBytesPerFrame));
+      currentTex->SetOutOfCoreMaximumScreenSpaceError(
+        this->Parent->OutOfCoreMaximumScreenSpaceError *
+        std::max(1.0, static_cast<double>(this->Parent->ImageSampleDistance)));
+    };
+    if (outOfCore)
+    {
+      prepareOutOfCore();
+    }
+
+    if (this->NeedToInitializeResources || outOfCoreChanged ||
+      (input->GetMTime() > it->second.Texture->UploadTime) ||
       (scalars != it->second.Texture->GetLoadedScalars()) ||
       (scalars != nullptr && scalars->GetMTime() > it->second.Texture->UploadTime))
     {
       auto& volInput = this->Parent->AssembledInputs[port];
       auto volumeTex = volInput.Texture.GetPointer();
+      volumeTex->SetOutOfCoreInputMTime(this->Parent->GetInput(port)->GetMTime());
       volumeTex->SetPartitions(this->Partitions[0], this->Partitions[1], this->Partitions[2]);
-      success &= volumeTex->LoadVolume(
+      bool loaded = volumeTex->LoadVolume(
         ren, input, scalars, this->Parent->CellFlag, property->GetInterpolationType());
+      if (!loaded && !outOfCore && !this->MultiVolume &&
+        this->Parent->OutOfCoreMode == vtkOpenGLGPUVolumeRayCastMapper::OutOfCoreAuto &&
+        this->IsOutOfCorePossible(input, scalars, property))
+      {
+        // The GPU has less memory than expected: from bricks, until the memory
+        // or the resources change.
+        this->InCoreRefusedBytes = vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::GetTextureBytes(
+          vtkImageData::SafeDownCast(input), scalars);
+        this->InCoreRefusedMemory = memory;
+        outOfCore = true;
+        volumeTex->SetOutOfCore(true);
+        it->second.DeviationLookup = blendMode == vtkVolumeMapper::COMPOSITE_BLEND &&
+          property->GetTransferFunctionMode() == vtkVolumeProperty::TF_1D;
+        this->DeviationLookup = it->second.DeviationLookup;
+        prepareOutOfCore();
+        loaded = volumeTex->LoadVolume(
+          ren, input, scalars, this->Parent->CellFlag, property->GetInterpolationType());
+      }
+      success &= loaded;
       volInput.ComponentMode = this->GetComponentMode(property, scalars);
     }
-    else
+    // A brick tree built since the last frame is drawn from this frame on:
+    // take it before the transfer functions and the shader are updated.
+    if (outOfCore)
     {
-      // Update vtkVolumeTexture
-      it->second.Texture->UpdateVolume(property);
+      currentTex->UpdateOutOfCoreBuild(ren);
     }
+    // Apply the changes of the property (interpolation) to the textures
+    currentTex->UpdateVolume(property);
 
     // Volume may have changed, so make sure the helper updates its reference to it.
     it->second.Volume = vol;
@@ -3316,6 +3564,13 @@ void vtkOpenGLGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol
 
   // Restore the previous scattering blending settings
   this->VolumetricScatteringBlending = previousVolumetricScatteringBlending;
+
+  // Out-of-core rendering drew coarser bricks while finer ones are uploaded:
+  // ask for another render. Observers must schedule it, not render here.
+  if (this->GetOutOfCoreRefinementPending())
+  {
+    this->InvokeEvent(vtkCommand::UpdateDataEvent, nullptr);
+  }
 }
 
 //------------------------------------------------------------------------------
@@ -3337,6 +3592,9 @@ bool vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::ShaderRebuildNeeded(
   vtkCamera* cam, vtkVolume* vol, vtkMTimeType renderPassTime, vtkRenderer* ren)
 {
   return (this->NeedToInitializeResources || this->VolumePropertyChanged ||
+    this->ShaderDrawnInBlocks != this->DrawnInBlocks() ||
+    this->ShaderDeviationLookup != this->DeviationLookup ||
+    this->ShaderExactExtremum != this->ExactExtremum() ||
     vol->GetShaderProperty()->GetShaderMTime() > this->ShaderBuildTime.GetMTime() ||
     this->Parent->GetMTime() > this->ShaderBuildTime.GetMTime() ||
     cam->GetParallelProjection() != this->LastProjectionParallel ||
@@ -3574,17 +3832,28 @@ void vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::BindTransformations(
   prog->SetUniform3fv(
     "in_eyePosObjs", numVolumes, reinterpret_cast<const float(*)[3]>(this->EyePosVec.data()));
 
-  // Reference of the sample grid along the rays (see vtkvolume::BaseInit): a
-  // point fixed in dataset coordinates, the same for every block, close to
-  // the data to keep the precision of the grid phase.
-  if (!this->MultiVolume && numInputs == 1)
+  // Box where the sample grid of the rays starts when the volume is drawn
+  // in blocks (see vtkvolume::BaseInit): the whole dataset, the same for
+  // every block.
+  if (!this->MultiVolume && numInputs == 1 && prog->IsUniformUsed("in_rayGridBox"))
   {
-    double bounds[6];
-    this->Parent->AssembledInputs.begin()->second.Texture->GetFullDatasetBounds(bounds);
-    float gridOrigin[3] = { static_cast<float>(0.5 * (bounds[0] + bounds[1])),
-      static_cast<float>(0.5 * (bounds[2] + bounds[3])),
-      static_cast<float>(0.5 * (bounds[4] + bounds[5])) };
-    prog->SetUniform3fv("in_rayGridOrigin", 1, &gridOrigin);
+    vtkVolumeTexture* texture = this->Parent->AssembledInputs.begin()->second.Texture;
+    double box[6];
+    texture->GetRayGridBox(box);
+    const float gridBox[2][3] = { { static_cast<float>(box[0]), static_cast<float>(box[2]),
+                                    static_cast<float>(box[4]) },
+      { static_cast<float>(box[1]), static_cast<float>(box[3]), static_cast<float>(box[5]) } };
+    prog->SetUniform3fv("in_rayGridBox", 2, gridBox);
+    // GLSL matrices are column-major
+    vtkNew<vtkMatrix4x4> dataToBox;
+    dataToBox->DeepCopy(texture->GetRayGridDataToBox());
+    dataToBox->Transpose();
+    float matrix[16];
+    for (int i = 0; i < 16; ++i)
+    {
+      matrix[i] = static_cast<float>(dataToBox->GetData()[i]);
+    }
+    prog->SetUniformMatrix4x4("in_rayGridDataToBox", matrix);
   }
 }
 
@@ -3625,6 +3894,13 @@ void vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::SetVolumeShaderParameters(
       scalePtr = &volTex->Scale;
       biasPtr = &volTex->Bias;
     }
+    if (block->HasValueMapping)
+    {
+      tscale[0] = block->ValueScale;
+      tbias[0] = block->ValueBias;
+      scalePtr = &tscale;
+      biasPtr = &tbias;
+    }
     vtkInternal::CopyVector<float, 4>(*scalePtr, this->ScaleVec.data(), index * 4);
     vtkInternal::CopyVector<float, 4>(*biasPtr, this->BiasVec.data(), index * 4);
     vtkInternal::CopyVector<float, 3>(block->CellStep, this->StepVec.data(), index * 3);
@@ -3636,6 +3912,13 @@ void vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::SetVolumeShaderParameters(
 
     input.second.ActivateTransferFunction(prog, this->Parent->BlendMode);
     index++;
+  }
+  // Rows of the transfer function tables for the deviations of coarse
+  // bricks (see vtkvolume::ShadingSingleInput).
+  if (prog->IsUniformUsed("in_deviationLookup"))
+  {
+    const auto& input = this->Parent->AssembledInputs.begin()->second;
+    prog->SetUniform3f("in_deviationLookup", input.DeviationLookupParameters);
   }
   prog->SetUniform4fv(
     "in_volume_scale", numInputs, reinterpret_cast<const float(*)[4]>(this->ScaleVec.data()));
@@ -3971,6 +4254,15 @@ void vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::RenderSingleInput(
   auto vol = input.Volume;
   auto volumeTex = input.Texture.GetPointer();
 
+  if (volumeTex->GetOutOfCoreActive())
+  {
+    // Bricks that cannot contribute to the image are not uploaded nor drawn.
+    volumeTex->SetOutOfCoreVisibility(this->MakeOutOfCoreVisibility(vol, volumeTex));
+    volumeTex->SetOutOfCoreClippingPlanes(vol->GetProperty()->GetUseClippedVoxelIntensity()
+        ? nullptr
+        : this->Parent->GetClippingPlanes());
+  }
+
   // Sort blocks in case the viewpoint changed, it immediately returns if there
   // is a single block.
   vol->GetModelToWorldMatrix(this->TempMatrix4x4);
@@ -4020,6 +4312,255 @@ void vtkOpenGLGPUVolumeRayCastMapper::SetPartitions(
 }
 
 //------------------------------------------------------------------------------
+vtkVolumeTexture* vtkOpenGLGPUVolumeRayCastMapper::GetVolumeTexture()
+{
+  if (this->AssembledInputs.empty())
+  {
+    return nullptr;
+  }
+  return this->AssembledInputs.begin()->second.Texture.GetPointer();
+}
+
+//------------------------------------------------------------------------------
+bool vtkOpenGLGPUVolumeRayCastMapper::GetOutOfCoreDeviationLookup()
+{
+  return this->Impl->DeviationLookup;
+}
+
+//------------------------------------------------------------------------------
+bool vtkOpenGLGPUVolumeRayCastMapper::GetExactBlockExtremum()
+{
+  return this->Impl->ExactExtremum();
+}
+
+//------------------------------------------------------------------------------
+bool vtkOpenGLGPUVolumeRayCastMapper::GetOutOfCoreActive()
+{
+  vtkVolumeTexture* texture = this->GetVolumeTexture();
+  return texture && texture->GetOutOfCoreActive();
+}
+
+//------------------------------------------------------------------------------
+vtkIdType vtkOpenGLGPUVolumeRayCastMapper::GetGPUMemoryInBytes()
+{
+  return this->GetMaxMemoryInBytes() > 0 ? this->GetMaxMemoryInBytes()
+                                         : this->Impl->DetectedGPUMemory;
+}
+
+//------------------------------------------------------------------------------
+bool vtkOpenGLGPUVolumeRayCastMapper::GetOutOfCoreBuilding()
+{
+  vtkVolumeTexture* texture = this->GetVolumeTexture();
+  return texture && texture->GetOutOfCoreActive() && texture->GetOutOfCoreBuilding();
+}
+
+//------------------------------------------------------------------------------
+bool vtkOpenGLGPUVolumeRayCastMapper::GetOutOfCoreBuildFailed()
+{
+  vtkVolumeTexture* texture = this->GetVolumeTexture();
+  return texture && texture->GetOutOfCoreActive() && texture->GetOutOfCoreBuildFailed();
+}
+
+//------------------------------------------------------------------------------
+double vtkOpenGLGPUVolumeRayCastMapper::GetOutOfCoreBuildProgress()
+{
+  vtkVolumeTexture* texture = this->GetVolumeTexture();
+  return texture && texture->GetOutOfCoreActive() ? texture->GetOutOfCoreBuildProgress() : 1.0;
+}
+
+//------------------------------------------------------------------------------
+int vtkOpenGLGPUVolumeRayCastMapper::GetOutOfCoreFinestDrawnLevel()
+{
+  vtkVolumeTexture* texture = this->GetVolumeTexture();
+  return texture && texture->GetOutOfCoreActive() ? texture->GetOutOfCoreFinestDrawnLevel() : -1;
+}
+
+//------------------------------------------------------------------------------
+int vtkOpenGLGPUVolumeRayCastMapper::GetOutOfCoreCoarsestDrawnLevel()
+{
+  vtkVolumeTexture* texture = this->GetVolumeTexture();
+  return texture && texture->GetOutOfCoreActive() ? texture->GetOutOfCoreCoarsestDrawnLevel() : -1;
+}
+
+//------------------------------------------------------------------------------
+bool vtkOpenGLGPUVolumeRayCastMapper::GetOutOfCoreRefinementPending()
+{
+  vtkVolumeTexture* texture = this->GetVolumeTexture();
+  return texture && texture->GetOutOfCoreActive() && texture->GetOutOfCoreRefinementPending();
+}
+
+//------------------------------------------------------------------------------
+bool vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::IsOutOfCorePossible(
+  vtkDataSet* input, vtkDataArray* scalars, vtkVolumeProperty* property)
+{
+  return this->Parent->MaskInput == nullptr &&
+    (property->GetTransferFunctionMode() != vtkVolumeProperty::TF_2D ||
+      this->Parent->GetTransfer2DYAxisArray() == nullptr) &&
+    vtkVolumeTexture::IsOutOfCoreSupported(input, scalars, this->Parent->CellFlag);
+}
+
+//------------------------------------------------------------------------------
+size_t vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::GetTextureBytes(
+  vtkImageData* image, vtkDataArray* scalars)
+{
+  int dims[3];
+  image->GetDimensions(dims);
+  return static_cast<size_t>(dims[0]) * dims[1] * dims[2] *
+    vtkVolumeTexture::GetTextureBytesPerValue(scalars->GetDataType());
+}
+
+//------------------------------------------------------------------------------
+bool vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::ShouldUseOutOfCore(vtkRenderer* ren,
+  vtkDataSet* input, vtkDataArray* scalars, vtkVolumeProperty* property, vtkVolumeTexture* texture)
+{
+  const int mode = this->Parent->OutOfCoreMode;
+  if (mode == vtkOpenGLGPUVolumeRayCastMapper::OutOfCoreOff ||
+    !this->IsOutOfCorePossible(input, scalars, property))
+  {
+    return false;
+  }
+  if (mode == vtkOpenGLGPUVolumeRayCastMapper::OutOfCoreOn)
+  {
+    return true;
+  }
+
+  // Auto: when the texture would not fit in one 3D texture, or in the budget
+  // next to the other volumes (of this view and of other ones).
+  vtkImageData* image = vtkImageData::SafeDownCast(input);
+  int dims[3];
+  image->GetDimensions(dims);
+  vtkOpenGLRenderWindow* context = vtkOpenGLRenderWindow::SafeDownCast(ren->GetRenderWindow());
+  const int maxSize = context ? vtkTextureObject::GetMaximumTextureSize3D(context) : 2048;
+  if (dims[0] > maxSize || dims[1] > maxSize || dims[2] > maxSize)
+  {
+    return true;
+  }
+  const size_t bytes =
+    vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::GetTextureBytes(image, scalars);
+  const vtkIdType memory = this->GetGPUMemory(ren);
+  if (this->InCoreRefusedBytes > 0 && bytes >= this->InCoreRefusedBytes &&
+    memory == this->InCoreRefusedMemory)
+  {
+    return true;
+  }
+  // With unknown GPU memory, only the texture size decides: in-core
+  // rendering is what worked before out-of-core rendering existed.
+  return memory > 0 && !texture->GetFitsInCore(bytes, texture->GetOutOfCoreMemoryBudget());
+}
+
+//------------------------------------------------------------------------------
+vtkIdType vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::GetGPUMemory(vtkRenderer* ren)
+{
+  if (this->Parent->GetMaxMemoryInBytes() > 0)
+  {
+    return this->Parent->GetMaxMemoryInBytes();
+  }
+  vtkRenderWindow* window = ren ? ren->GetRenderWindow() : nullptr;
+  if (window && window != this->GPUMemoryWindow)
+  {
+    // The context is current during the render. Memory does not change
+    // during the life of a window, except the free memory AMD reports, which
+    // is read once per window: the largest value of a GPU is the one before
+    // the volumes, of this view or others, were uploaded.
+    this->GPUMemoryWindow = window;
+    this->DetectedGPUMemory = 0;
+    if (vtkOpenGLRenderWindow* glWindow = vtkOpenGLRenderWindow::SafeDownCast(window))
+    {
+      this->DetectedGPUMemory = glWindow->GetGPUMemoryInBytes();
+      if (this->DetectedGPUMemory > 0)
+      {
+        static std::mutex mutex;
+        static std::map<std::string, vtkIdType> largest; // by renderer
+        const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+        std::lock_guard<std::mutex> lock(mutex);
+        vtkIdType& memory = largest[renderer ? renderer : ""];
+        memory = std::max(memory, this->DetectedGPUMemory);
+        this->DetectedGPUMemory = memory;
+      }
+    }
+#ifdef _WIN32
+    if (this->DetectedGPUMemory == 0)
+    {
+      // DXGI on Windows, for drivers without OpenGL memory queries (Intel).
+      vtkNew<vtkGPUInfoList> gpus;
+      gpus->Probe();
+      if (gpus->GetNumberOfGPUs() > 0)
+      {
+        vtkGPUInfo* gpu = gpus->GetGPUInfo(0);
+        this->DetectedGPUMemory = static_cast<vtkIdType>(gpu->GetDedicatedVideoMemory() > 0
+            ? gpu->GetDedicatedVideoMemory()
+            : gpu->GetDedicatedSystemMemory());
+      }
+    }
+#endif
+  }
+  return this->DetectedGPUMemory;
+}
+
+//------------------------------------------------------------------------------
+std::function<bool(double, double)>
+vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::MakeOutOfCoreVisibility(
+  vtkVolume* vol, vtkVolumeTexture* volumeTex)
+{
+  // Only composite blending makes a fully transparent brick invisible.
+  vtkVolumeProperty* property = vol->GetProperty();
+  if (this->Parent->GetBlendMode() != vtkVolumeMapper::COMPOSITE_BLEND ||
+    property->GetTransferFunctionMode() != vtkVolumeProperty::TF_1D)
+  {
+    return {};
+  }
+  vtkSmartPointer<vtkPiecewiseFunction> opacity = property->GetScalarOpacity(0);
+  if (!opacity || opacity->GetSize() < 1)
+  {
+    return {};
+  }
+
+  // The opacity table covers this range; values outside take the end values
+  // (as vtkVolumeInputHelper::UpdateOpacityTransferFunction builds it).
+  double range[2];
+  if (this->Parent->GetScalarOpacityRangeType() == vtkGPUVolumeRayCastMapper::SCALAR)
+  {
+    range[0] = volumeTex->ScalarRange[0][0];
+    range[1] = volumeTex->ScalarRange[0][1];
+  }
+  else
+  {
+    opacity->GetRange(range);
+  }
+  std::vector<std::pair<double, double>> nodes;
+  for (int i = 0; i < opacity->GetSize(); ++i)
+  {
+    double node[4];
+    opacity->GetNodeValue(i, node);
+    nodes.emplace_back(node[0], node[1]);
+  }
+  // The table has at least 1024 entries and is read with linear
+  // interpolation: a value can pick up the opacity of entries up to about two
+  // entries away. Widen the range of a brick by four.
+  const double margin = 4.0 * (range[1] - range[0]) / 1024.0;
+
+  return [opacity, nodes, range, margin](double lo, double hi) -> bool
+  {
+    const double a = vtkMath::ClampValue(lo - margin, range[0], range[1]);
+    const double b = vtkMath::ClampValue(hi + margin, range[0], range[1]);
+    // The function is monotonic between nodes: its maximum on [a, b] is at
+    // a, b or a node inside.
+    if (opacity->GetValue(a) > 0.0 || opacity->GetValue(b) > 0.0)
+    {
+      return true;
+    }
+    for (const auto& node : nodes)
+    {
+      if (node.first > a && node.first < b && node.second > 0.0)
+      {
+        return true;
+      }
+    }
+    return false;
+  };
+}
+
+//------------------------------------------------------------------------------
 void vtkOpenGLGPUVolumeRayCastMapper::GetReductionRatio(double* ratio)
 {
   ratio[0] = ratio[1] = ratio[2] = 1.0; // default
@@ -4034,8 +4575,13 @@ void vtkOpenGLGPUVolumeRayCastMapper::GetReductionRatio(double* ratio)
   const int dimCount = input->GetDataDimension();
   const size_t scalarSize = static_cast<size_t>(input->GetScalarSize());
   const size_t currentSize = static_cast<size_t>(dims[0]) * dims[1] * dims[2] * scalarSize;
-  const size_t maxSize = static_cast<size_t>(
-    this->GetMaxMemoryInBytes() * static_cast<double>(this->GetMaxMemoryFraction()));
+  const vtkIdType memory = this->GetGPUMemoryInBytes();
+  if (memory <= 0)
+  {
+    return; // unknown: no reduction
+  }
+  const size_t maxSize =
+    static_cast<size_t>(memory * static_cast<double>(this->GetMaxMemoryFraction()));
 
   if (currentSize > maxSize)
   {

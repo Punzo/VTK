@@ -10,6 +10,11 @@
 #include "vtkPiecewiseFunction.h"
 #include "vtkTextureObject.h"
 
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <vector>
+
 // vtkStandardNewMacro(vtkOpenGLVolumeLookupTable);
 
 //------------------------------------------------------------------------------
@@ -146,6 +151,14 @@ void vtkOpenGLVolumeLookupTable::Update(vtkObject* func, double scalarRange[2], 
     int idealW = 1024;
     int newHeight = 1;
     this->ComputeIdealTextureSize(func, idealW, newHeight, renWin);
+    if (newHeight == 1 && this->DeviationRows > 1)
+    {
+      newHeight = this->DeviationRows;
+      // The points of the function are at least a sample apart: enough to
+      // look it up, not to smooth it (a sample can be wider than the noise
+      // when the range is that of a source thousands of times brighter).
+      idealW = std::max(idealW, 16 * std::min(idealW, 1024));
+    }
     int const newWidth = this->GetMaximumSupportedTextureWidth(renWin, idealW);
     if (!this->Table || this->TextureWidth != newWidth || this->TextureHeight != newHeight)
     {
@@ -184,13 +197,142 @@ bool vtkOpenGLVolumeLookupTable::NeedsUpdate(vtkObject* func, double scalarRange
   }
   if (scalarRange[0] != this->LastRange[0] || scalarRange[1] != this->LastRange[1] ||
     func->GetMTime() > this->BuildTime || this->TextureObject->GetMTime() > this->BuildTime ||
-    !this->TextureObject->GetHandle())
+    !this->TextureObject->GetHandle() || this->DeviationRows != this->LastDeviationRows ||
+    this->MaximumDeviation != this->LastMaximumDeviation)
   {
     this->LastRange[0] = scalarRange[0];
     this->LastRange[1] = scalarRange[1];
+    this->LastDeviationRows = this->DeviationRows;
+    this->LastMaximumDeviation = this->MaximumDeviation;
     return true;
   }
   return false;
+}
+
+//------------------------------------------------------------------------------
+void vtkOpenGLVolumeLookupTable::SetDeviationRows(int rows, double maximumDeviation)
+{
+  this->DeviationRows = std::max(1, rows);
+  this->MaximumDeviation = this->DeviationRows > 1 ? std::max(0.0, maximumDeviation) : 0.0;
+}
+
+//------------------------------------------------------------------------------
+double vtkOpenGLVolumeLookupTable::GetRowDeviation(int row) const
+{
+  if (this->TextureHeight < 2)
+  {
+    return 0.0;
+  }
+  const double y = static_cast<double>(row) / (this->TextureHeight - 1);
+  const double smallest = vtkOpenGLVolumeLookupTable::SmallestDeviation;
+  const double deviation = smallest * std::expm1(y * std::log1p(this->MaximumDeviation / smallest));
+  return deviation * (this->TextureWidth - 1);
+}
+
+//------------------------------------------------------------------------------
+void vtkOpenGLVolumeLookupTable::GaussianSmooth(const double* in, double* out, int n, double sigma)
+{
+  if (n <= 0)
+  {
+    return;
+  }
+  if (sigma < 1e-3)
+  {
+    std::copy(in, in + n, out);
+    return;
+  }
+  auto at = [&](long long i) { return in[std::min<long long>(std::max<long long>(i, 0), n - 1)]; };
+  if (sigma <= 8.0)
+  {
+    // The values are interpolated linearly between the samples: the weight of
+    // sample k is the mean of its hat function, 1 - |x - k|, over the normal
+    // distribution. It is the second difference of
+    // E[max(t - x, 0)] = t * cdf(t) + sigma^2 * pdf(t).
+    auto ramp = [sigma](double t)
+    {
+      const double u = t / (sigma * std::sqrt(2.0));
+      return 0.5 * t * std::erfc(-u) + sigma * std::exp(-u * u) / std::sqrt(2.0 * vtkMath::Pi());
+    };
+    const int radius = static_cast<int>(std::ceil(5.0 * sigma)) + 1;
+    std::vector<double> weights(2 * radius + 1);
+    double total = 0.0;
+    for (int k = -radius; k <= radius; ++k)
+    {
+      // of -|k|: the terms are small there, without cancellation
+      const double t = -std::abs(k);
+      weights[k + radius] = std::max(ramp(t + 1.0) - 2.0 * ramp(t) + ramp(t - 1.0), 0.0);
+      total += weights[k + radius];
+    }
+    for (int i = 0; i < n; ++i)
+    {
+      double sum = 0.0;
+      for (int k = -radius; k <= radius; ++k)
+      {
+        sum += weights[k + radius] * at(static_cast<long long>(i) + k);
+      }
+      out[i] = sum / total;
+    }
+    return;
+  }
+
+  // The result varies slowly: the same kernel on a grid of blocks of samples,
+  // a quarter of sigma wide at most, and cubic interpolation of it. (Box
+  // filters are as fast, but have no tail: they lose the opacity of the noise
+  // that is a few standard deviations below a threshold.)
+  const int block = static_cast<int>(std::min(sigma / 4.0, 1e6));
+  // The mean of a block adds the variance of its samples to the kernel, and
+  // the linear interpolation between the samples adds 1/6.
+  const double variance =
+    sigma * sigma + 1.0 / 6.0 - (static_cast<double>(block) * block - 1) / 12.0;
+  const int radius = static_cast<int>(std::ceil(5.0 * sigma / block));
+  std::vector<double> weights(2 * radius + 1);
+  double total = 0.0;
+  for (int k = -radius; k <= radius; ++k)
+  {
+    const double x = static_cast<double>(k) * block;
+    weights[k + radius] = std::exp(-0.5 * x * x / variance);
+    total += weights[k + radius];
+  }
+  // Results at the centers of the blocks from -2 to blocks + 1, for the
+  // interpolation, from the means of the blocks that the kernel reaches.
+  const int blocks = (n + block - 1) / block;
+  const int border = 2;
+  std::vector<double> means(blocks + 2 * (border + radius));
+  for (int j = 0; j < static_cast<int>(means.size()); ++j)
+  {
+    const long long first = static_cast<long long>(j - border - radius) * block;
+    if (first >= n || first + block <= 0)
+    {
+      means[j] = at(first);
+      continue;
+    }
+    double sum = 0.0;
+    for (int k = 0; k < block; ++k)
+    {
+      sum += at(first + k);
+    }
+    means[j] = sum / block;
+  }
+  std::vector<double> smooth(blocks + 2 * border);
+  for (int j = 0; j < static_cast<int>(smooth.size()); ++j)
+  {
+    smooth[j] = std::inner_product(weights.begin(), weights.end(), means.begin() + j, 0.0) / total;
+  }
+  for (int i = 0; i < n; ++i)
+  {
+    const double position = (i - 0.5 * (block - 1)) / block;
+    const int below = static_cast<int>(std::floor(position));
+    const double t = position - below;
+    const double* v = smooth.data() + below + border; // v[-1] to v[2]
+    const double value = v[0] +
+      0.5 * t *
+        (v[1] - v[-1] +
+          t *
+            (2.0 * v[-1] - 5.0 * v[0] + 4.0 * v[1] - v[2] +
+              t * (3.0 * (v[0] - v[1]) + v[2] - v[-1])));
+    // without overshoot: the tables hold opacities and colors
+    out[i] = std::min(std::max(value, std::min(v[0], v[1])), std::max(v[0], v[1]));
+  }
 }
 
 //------------------------------------------------------------------------------
