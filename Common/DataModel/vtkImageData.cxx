@@ -3,9 +3,11 @@
 
 #include "vtkImageData.h"
 
+#include "vtkArrayDispatch.h"
 #include "vtkCellData.h"
 #include "vtkConstantArray.h"
 #include "vtkDataArray.h"
+#include "vtkDataArrayRange.h"
 #include "vtkDoubleArray.h"
 #include "vtkGenericCell.h"
 #include "vtkInformation.h"
@@ -16,10 +18,16 @@
 #include "vtkObjectFactory.h"
 #include "vtkPointData.h"
 #include "vtkPoints.h"
+#include "vtkSMPThreadLocal.h"
+#include "vtkSMPTools.h"
 #include "vtkStructuredCellArray.h"
 #include "vtkStructuredPointArray.h"
 #include "vtkUnsignedCharArray.h"
 #include "vtkVoxel.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 VTK_ABI_NAMESPACE_BEGIN
 vtkStandardNewMacro(vtkImageData);
@@ -1831,6 +1839,79 @@ void vtkImageData::ApplyPhysicalToIndexMatrix(vtkMatrix4x4* sourcePhysicalToInde
   this->ApplyIndexToPhysicalMatrix(indexToPhysicalMatrix);
 }
 
+namespace
+{
+//------------------------------------------------------------------------------
+// The smallest and the largest of some values; none yet: Min > Max.
+template <typename T>
+struct ValueExtremes
+{
+  T Min;
+  T Max;
+
+  ValueExtremes()
+  {
+    if constexpr (std::numeric_limits<T>::has_infinity)
+    {
+      this->Min = std::numeric_limits<T>::infinity();
+      this->Max = -std::numeric_limits<T>::infinity();
+    }
+    else
+    {
+      this->Min = std::numeric_limits<T>::max();
+      this->Max = std::numeric_limits<T>::lowest();
+    }
+  }
+};
+
+//------------------------------------------------------------------------------
+// Extends a range by the values of the first component of
+// the first `size` tuples of an array, in parallel. NaN values are ignored.
+struct ScalarRangeWorker
+{
+  template <typename ArrayT>
+  void operator()(ArrayT* array, vtkIdType size, double range[2])
+  {
+    using T = vtk::GetAPIType<ArrayT>;
+    using Extremes = ValueExtremes<T>;
+    vtkSMPThreadLocal<Extremes> local;
+    vtkSMPTools::For(0, size,
+      [&](vtkIdType begin, vtkIdType end)
+      {
+        const auto tuples = vtk::DataArrayTupleRange(array, begin, end);
+        Extremes extremes = local.Local();
+        for (const auto tuple : tuples)
+        {
+          // (false for NaN)
+          const T value = tuple[0];
+          extremes.Min = value < extremes.Min ? value : extremes.Min;
+          extremes.Max = value > extremes.Max ? value : extremes.Max;
+        }
+        local.Local() = extremes;
+      });
+    for (const Extremes& extremes : local)
+    {
+      if (extremes.Min <= extremes.Max)
+      {
+        range[0] = std::min(range[0], static_cast<double>(extremes.Min));
+        range[1] = std::max(range[1], static_cast<double>(extremes.Max));
+      }
+    }
+  }
+};
+
+//------------------------------------------------------------------------------
+void ExtendScalarRange(vtkDataArray* array, vtkIdType size, double range[2])
+{
+  ScalarRangeWorker worker;
+  size = std::min(size, array->GetNumberOfTuples());
+  if (!vtkArrayDispatch::Dispatch::Execute(array, worker, size, range))
+  {
+    worker(array, size, range);
+  }
+}
+}
+
 //------------------------------------------------------------------------------
 // Override this method because of blanking
 void vtkImageData::ComputeScalarRange()
@@ -1839,13 +1920,21 @@ void vtkImageData::ComputeScalarRange()
   {
     vtkDataArray* ptScalars = this->PointData->GetScalars();
     vtkDataArray* cellScalars = this->CellData->GetScalars();
+    // Points and cells are blanked by the ghost arrays: without them, the
+    // values are read directly.
+    const bool pointGhosts = this->GetPointGhostArray() != nullptr;
+    const bool cellGhosts = pointGhosts || this->GetCellGhostArray() != nullptr;
     double ptRange[2];
     double cellRange[2];
     double s;
 
     ptRange[0] = VTK_DOUBLE_MAX;
     ptRange[1] = VTK_DOUBLE_MIN;
-    if (ptScalars)
+    if (ptScalars && !pointGhosts)
+    {
+      ExtendScalarRange(ptScalars, this->GetNumberOfPoints(), ptRange);
+    }
+    else if (ptScalars)
     {
       vtkIdType num = this->GetNumberOfPoints();
       for (vtkIdType id = 0; id < num; ++id)
@@ -1864,7 +1953,11 @@ void vtkImageData::ComputeScalarRange()
 
     cellRange[0] = ptRange[0];
     cellRange[1] = ptRange[1];
-    if (cellScalars)
+    if (cellScalars && !cellGhosts)
+    {
+      ExtendScalarRange(cellScalars, this->GetNumberOfCells(), cellRange);
+    }
+    else if (cellScalars)
     {
       vtkIdType num = this->GetNumberOfCells();
       for (vtkIdType id = 0; id < num; ++id)
