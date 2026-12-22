@@ -1568,6 +1568,21 @@ void vtkXOpenGLRenderWindow::SetParentId(void* arg)
   this->SetParentId(reinterpret_cast<Window>(arg));
 }
 
+vtkIdType vtkXOpenGLRenderWindow::GetGPUMemoryInBytes()
+{
+  // Only Mesa drivers have GLX_MESA_query_renderer.
+  if (GLAD_GLX_MESA_query_renderer && glXGetCurrentContext())
+  {
+    unsigned int MiB = 0;
+    if (glXQueryCurrentRendererIntegerMESA(GLX_RENDERER_VIDEO_MEMORY_MESA, &MiB) && MiB > 0)
+    {
+      return static_cast<vtkIdType>(MiB) * 1024 * 1024;
+    }
+  }
+  return this->Superclass::GetGPUMemoryInBytes();
+}
+
+//------------------------------------------------------------------------------
 const char* vtkXOpenGLRenderWindow::ReportCapabilities()
 {
   MakeCurrent();

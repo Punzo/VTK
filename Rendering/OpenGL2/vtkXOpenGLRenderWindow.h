@@ -147,6 +147,12 @@ public:
   const char* ReportCapabilities() override;
 
   /**
+   * Adds the video memory Mesa drivers report (GLX_MESA_query_renderer) to
+   * the queries of vtkOpenGLRenderWindow.
+   */
+  vtkIdType GetGPUMemoryInBytes() override;
+
+  /**
    * Is this render window using hardware acceleration? 0-false, 1-true
    */
   vtkTypeBool IsDirect() override;

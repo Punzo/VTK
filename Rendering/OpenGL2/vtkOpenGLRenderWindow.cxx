@@ -674,6 +674,42 @@ vtkOpenGLRenderWindow* vtkOpenGLRenderWindow::New()
 #endif
 
 //------------------------------------------------------------------------------
+vtkIdType vtkOpenGLRenderWindow::GetGPUMemoryInBytes()
+{
+  // Mesa also exposes both extensions, but llvmpipe 25.2 answers with
+  // uninitialized values after the first query (0x20202020 and similar).
+  // Only the drivers of NVIDIA and AMD are asked; Mesa answers through
+  // GLX_MESA_query_renderer in vtkXOpenGLRenderWindow.
+  const char* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+  const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+  if (!vendor || !version || strstr(version, "Mesa"))
+  {
+    return 0;
+  }
+  if (GLAD_GL_NVX_gpu_memory_info && strstr(vendor, "NVIDIA"))
+  {
+    GLint kiB = 0;
+    glGetIntegerv(GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, &kiB);
+    if (kiB > 0)
+    {
+      return static_cast<vtkIdType>(kiB) * 1024;
+    }
+  }
+  if (GLAD_GL_ATI_meminfo && (strstr(vendor, "ATI") || strstr(vendor, "AMD")))
+  {
+    // Free memory in the pool, largest free block, free auxiliary memory and
+    // largest auxiliary free block, in KiB.
+    GLint kiB[4] = { 0, 0, 0, 0 };
+    glGetIntegerv(GL_TEXTURE_FREE_MEMORY_ATI, kiB);
+    if (kiB[0] > 0)
+    {
+      return static_cast<vtkIdType>(kiB[0]) * 1024;
+    }
+  }
+  return 0;
+}
+
+//------------------------------------------------------------------------------
 const char* vtkOpenGLRenderWindow::ReportCapabilities()
 {
   this->MakeCurrent();

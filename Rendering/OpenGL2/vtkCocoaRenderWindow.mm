@@ -6,6 +6,7 @@
 #import "vtkCocoaMacOSXSDKCompatibility.h" // Needed to support old SDKs
 #import "vtkOpenGLRenderWindow.h"
 #import <Cocoa/Cocoa.h>
+#import <OpenGL/OpenGL.h> // CGL renderer information
 
 #import "vtkCocoaGLView.h"
 #import "vtkCocoaRenderWindow.h"
@@ -388,6 +389,41 @@ void vtkCocoaRenderWindow::UpdateContext()
 }
 
 //----------------------------------------------------------------------------
+vtkIdType vtkCocoaRenderWindow::GetGPUMemoryInBytes()
+{
+  vtkIdType bytes = this->Superclass::GetGPUMemoryInBytes();
+  CGLContextObj context = CGLGetCurrentContext();
+  GLint rendererID = 0;
+  if (bytes != 0 || !context ||
+    CGLGetParameter(context, kCGLCPCurrentRendererID, &rendererID) != kCGLNoError)
+  {
+    return bytes;
+  }
+  CGLRendererInfoObj info = nullptr;
+  GLint count = 0;
+  if (CGLQueryRendererInfo(0xffffffff, &info, &count) != kCGLNoError || !info)
+  {
+    return bytes;
+  }
+  for (GLint i = 0; i < count; ++i)
+  {
+    GLint id = 0;
+    if (CGLDescribeRenderer(info, i, kCGLRPRendererID, &id) == kCGLNoError &&
+      (id & kCGLRendererIDMatchingMask) == (rendererID & kCGLRendererIDMatchingMask))
+    {
+      GLint MiB = 0;
+      if (CGLDescribeRenderer(info, i, kCGLRPVideoMemoryMegabytes, &MiB) == kCGLNoError && MiB > 0)
+      {
+        bytes = static_cast<vtkIdType>(MiB) * 1024 * 1024;
+      }
+      break;
+    }
+  }
+  CGLDestroyRendererInfo(info);
+  return bytes;
+}
+
+//------------------------------------------------------------------------------
 const char* vtkCocoaRenderWindow::ReportCapabilities()
 {
   this->MakeCurrent();

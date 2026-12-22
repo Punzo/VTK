@@ -226,6 +226,12 @@ public:
   const char* ReportCapabilities() override;
 
   /**
+   * Adds the video memory of the current renderer (CGL renderer
+   * information) to the queries of vtkOpenGLRenderWindow.
+   */
+  vtkIdType GetGPUMemoryInBytes() override;
+
+  /**
    * Is this render window using hardware acceleration? 0-false, 1-true
    */
   vtkTypeBool IsDirect() override;

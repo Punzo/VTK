@@ -279,6 +279,20 @@ public:
   int SupportsOpenGL() override;
 
   /**
+   * Memory of the GPU of this window in bytes as the driver reports it, or 0
+   * when the driver does not report it. The context must be current.
+   *
+   * - NVIDIA driver (GL_NVX_gpu_memory_info): dedicated video memory.
+   * - AMD driver (GL_ATI_meminfo): free memory of the texture pool, at the
+   *   time of the call.
+   * - Mesa drivers through GLX (GLX_MESA_query_renderer) and macOS (CGL
+   *   renderer information): video memory, in the subclasses for those
+   *   windows. Mesa also exposes the two extensions above, with unreliable
+   *   values, so they are not queried on Mesa.
+   */
+  virtual vtkIdType GetGPUMemoryInBytes();
+
+  /**
    * Get report of capabilities for the render window
    */
   const char* ReportCapabilities() override;
