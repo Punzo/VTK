@@ -238,6 +238,7 @@ inline std::string BaseDeclarationFragment(vtkRenderer* vtkNotUsed(ren), vtkVolu
                  "\n"
                  "// Sample distance\n"
                  "uniform float in_sampleDistance;\n"
+                 "uniform vec3 in_rayGridOrigin;\n"
                  "\n"
                  "// Scales\n"
                  "uniform vec2 in_windowLowerLeftCorner;\n"
@@ -254,6 +255,9 @@ inline std::string BaseDeclarationFragment(vtkRenderer* vtkNotUsed(ren), vtkVolu
                  "\n"
                  "// Others\n"
                  "vec3 g_rayJitter = vec3(0.0);\n"
+                 "bool g_rayGridAligned = false;\n"
+                 "float g_rayGridPhase = 0.0;\n"
+                 "vec3 g_rayGridDirection = vec3(0.0);\n"
                  "\n"
                  "uniform vec2 in_averageIPRange;\n";
 
@@ -458,6 +462,24 @@ inline std::string BaseInit(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* mappe
     {
       shaderStr << "\
         \n    g_rayJitter = g_dirStep;\
+        \n";
+    }
+    if (numInputs == 1 && !(glMapper->GetCurrentPass() != vtkOpenGLGPUVolumeRayCastMapper::DepthPass &&
+                             glMapper->GetUseDepthPass() &&
+                             glMapper->GetBlendMode() == vtkVolumeMapper::COMPOSITE_BLEND))
+    {
+      // Samples on one grid along each ray, t = (k + jitter) * step from a
+      // fixed point, instead of one step after the entry point: the samples
+      // do not depend on where the ray enters the drawn geometry. Each grid
+      // point is sampled by exactly one block of a partitioned or out-of-core
+      // volume (entry excluded, exit included), with no gap and no double
+      // sample at block faces.
+      shaderStr << "\
+        \n  float entryStep = dot(ip_vertexPos.xyz - in_rayGridOrigin, rayDir) / in_sampleDistance;\
+        \n  g_rayJitter = g_dirStep * (1.0 - fract(entryStep - jitterValue));\
+        \n  g_rayGridAligned = true;\
+        \n  g_rayGridPhase = jitterValue;\
+        \n  g_rayGridDirection = rayDir;\
         \n";
     }
     shaderStr << "\
@@ -3553,6 +3575,20 @@ inline std::string ClippingDeclarationFragment(
       \n mat4 clip_texToObjMat;\
       \n mat4 clip_objToTexMat;\
       \n\
+      \n// Offset from a ray start moved to a clipping plane (world coordinates)\
+      \n// to the first sample: on the sample grid of the ray when it is used.\
+      \nvec3 clip_startOffset(vec3 startWorld)\
+      \n{\
+      \n  if (!g_rayGridAligned)\
+      \n  {\
+      \n    return g_rayJitter;\
+      \n  }\
+      \n  vec3 startData = (in_inverseVolumeMatrix[0] * vec4(startWorld, 1.0)).xyz;\
+      \n  float startStep = dot(startData - in_rayGridOrigin, g_rayGridDirection) /\
+      \n    in_sampleDistance;\
+      \n  return g_dirStep * (1.0 - fract(startStep - g_rayGridPhase));\
+      \n}\
+      \n\
       \n// Tighten the sample range as needed to account for clip planes. \
       \n// Arguments are in texture coordinates. \
       \n// Returns true if the range is at all valid after clipping. If not, \
@@ -3608,7 +3644,7 @@ inline std::string ClippingDeclarationFragment(
       \n      vec4 newStartPosTex = clip_objToTexMat * vec4(startPosObj.xyz, 1.0);\
       \n      newStartPosTex /= newStartPosTex.w;\
       \n      startPosTex = newStartPosTex.xyz;\
-      \n      startPosTex += g_rayJitter;\
+      \n      startPosTex += clip_startOffset(startPosObj.xyz);\
       \n    }\
       \n\
       \n    // Move the end position closer to the eye if needed:\

@@ -52,7 +52,8 @@
 
 #ifndef vtkVolumeTexture_h
 #define vtkVolumeTexture_h
-#include <map>    // For ImageDataBlockMap
+#include <algorithm> // For std::copy
+#include <map>       // For ImageDataBlockMap
 #include <vector> // For ImageDataBlocks
 
 #include "vtkMatrix4x4.h" // For vtkMatrix4
@@ -193,6 +194,14 @@ public:
 
   vtkSmartPointer<vtkTextureObject> BlankingTex;
 
+  /**
+   * Bounds of the whole loaded dataset, in dataset coordinates (all blocks).
+   */
+  void GetFullDatasetBounds(double bounds[6]) const
+  {
+    std::copy(this->FullDatasetBounds, this->FullDatasetBounds + 6, bounds);
+  }
+
 protected:
   vtkVolumeTexture();
   ~vtkVolumeTexture() override;
@@ -286,6 +295,7 @@ private:
 
   std::vector<Size3> TextureSizes;
   Size6 FullExtent;
+  double FullDatasetBounds[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
   Size3 FullSize;
   Size3 Partitions;
 

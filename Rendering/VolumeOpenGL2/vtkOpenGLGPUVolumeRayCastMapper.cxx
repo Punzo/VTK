@@ -3573,6 +3573,19 @@ void vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::BindTransformations(
     "in_texMax", numVolumes, reinterpret_cast<const float(*)[3]>(this->TexMaxVec.data()));
   prog->SetUniform3fv(
     "in_eyePosObjs", numVolumes, reinterpret_cast<const float(*)[3]>(this->EyePosVec.data()));
+
+  // Reference of the sample grid along the rays (see vtkvolume::BaseInit): a
+  // point fixed in dataset coordinates, the same for every block, close to
+  // the data to keep the precision of the grid phase.
+  if (!this->MultiVolume && numInputs == 1)
+  {
+    double bounds[6];
+    this->Parent->AssembledInputs.begin()->second.Texture->GetFullDatasetBounds(bounds);
+    float gridOrigin[3] = { static_cast<float>(0.5 * (bounds[0] + bounds[1])),
+      static_cast<float>(0.5 * (bounds[2] + bounds[3])),
+      static_cast<float>(0.5 * (bounds[4] + bounds[5])) };
+    prog->SetUniform3fv("in_rayGridOrigin", 1, &gridOrigin);
+  }
 }
 
 //------------------------------------------------------------------------------

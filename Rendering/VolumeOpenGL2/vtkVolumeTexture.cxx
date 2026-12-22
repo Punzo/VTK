@@ -68,6 +68,7 @@ vtkStandardNewMacro(vtkVolumeTexture);
 bool vtkVolumeTexture::LoadVolume(
   vtkRenderer* ren, vtkDataSet* data, vtkDataArray* scalars, int isCell, int interpolation)
 {
+  data->GetBounds(this->FullDatasetBounds);
   this->ClearBlocks();
   this->Scalars = scalars;
   this->IsCellData = isCell;
