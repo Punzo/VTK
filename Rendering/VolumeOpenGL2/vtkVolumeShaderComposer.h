@@ -712,6 +712,33 @@ inline std::string ComputeGradientDeclaration(
       "  g2.x = texture3D(volume, vec3(texPosNvec[0]))[c];\n"
       "  g2.y = texture3D(volume, vec3(texPosNvec[1]))[c];\n"
       "  g2.z = texture3D(volume, vec3(texPosNvec[2]))[c];\n"
+      "\n"
+      "  // Blank (NaN) neighbours: one-sided differences with the centre value,\n"
+      "  // written as the reflection of the valid neighbour (2 c - g) so that\n"
+      "  // g1 - g2 keeps the central-difference scale; no valid neighbour along\n"
+      "  // an axis means no change along it.\n"
+      "  bvec3 g1Blank = isnan(g1);\n"
+      "  bvec3 g2Blank = isnan(g2);\n"
+      "  if (any(g1Blank) || any(g2Blank))\n"
+      "  {\n"
+      "    float centre = texture3D(volume, texPos)[c];\n"
+      "    for (int i = 0; i < 3; ++i)\n"
+      "    {\n"
+      "      if (g1Blank[i] && g2Blank[i])\n"
+      "      {\n"
+      "        g1[i] = centre;\n"
+      "        g2[i] = centre;\n"
+      "      }\n"
+      "      else if (g1Blank[i])\n"
+      "      {\n"
+      "        g1[i] = 2.0 * centre - g2[i];\n"
+      "      }\n"
+      "      else if (g2Blank[i])\n"
+      "      {\n"
+      "        g2[i] = 2.0 * centre - g1[i];\n"
+      "      }\n"
+      "    }\n"
+      "  }\n"
       "\n");
     if (UseClippedVoxelIntensity(inputs) && mapper->GetClippingPlanes())
     {
@@ -2705,6 +2732,15 @@ inline std::string ShadingSingleInput(vtkRenderer* vtkNotUsed(ren), vtkVolumeMap
         \n      scalar = scalar * in_volume_scale[0] + in_volume_bias[0];");
   }
 
+  // Blank (NaN) voxels hold no data: their samples are skipped, so they are
+  // transparent in every blend mode. Without this, the transfer function
+  // lookup of a NaN is undefined (some drivers return the last entry and
+  // draw blanked regions as opaque blocks), and one NaN sample turns a MIP
+  // result into NaN.
+  shaderStr += std::string("\
+      \n      if (!any(isnan(scalar)))\
+      \n      {");
+
   if (mapper->GetBlendMode() == vtkVolumeMapper::MAXIMUM_INTENSITY_BLEND)
   {
     if (noOfComponents > 1)
@@ -3008,6 +3044,7 @@ inline std::string ShadingSingleInput(vtkRenderer* vtkNotUsed(ren), vtkVolumeMap
   }
 
   shaderStr += std::string("\
+      \n      }\
       \n      }");
   return shaderStr;
 }
