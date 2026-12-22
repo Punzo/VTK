@@ -16,6 +16,7 @@ set(nowrap_classes
   vtkOpenGLVolumeOpacityTable
   vtkOpenGLVolumeRGBTable
   vtkOpenGLVolumeTransferFunction2D
+  vtkVolumeBrickPyramid
   vtkVolumeInputHelper)
 
 set(shader_files

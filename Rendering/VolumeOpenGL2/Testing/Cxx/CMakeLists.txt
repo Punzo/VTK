@@ -22,6 +22,7 @@ set (VolumeOpenGL2CxxTests
   TestGPURayCastUserShader2.cxx
   TestSurfaceProbeVolumeMapper.cxx
   TestSurfaceProbeVolumeMapperColoring.cxx
+  TestVolumeBrickPyramid.cxx,NO_VALID
   )
 
 # everyone gets these tests
