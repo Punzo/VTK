@@ -3220,11 +3220,18 @@ inline std::string ShadingExit(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* ma
   {
     return std::string();
   }
-  else if (mapper->GetBlendMode() == vtkVolumeMapper::MAXIMUM_INTENSITY_BLEND)
+  // A ray without any sample (blank, masked or cropped voxels only) has no
+  // maximum nor minimum: nothing is drawn, as for the average.
+  const std::string discardWithoutSamples("\
+         \n  if (l_firstValue)\
+         \n  {\
+         \n    discard;\
+         \n  }");
+  if (mapper->GetBlendMode() == vtkVolumeMapper::MAXIMUM_INTENSITY_BLEND)
   {
     if (noOfComponents > 1 && independentComponents)
     {
-      return std::string("\
+      return discardWithoutSamples + std::string("\
           \n   g_srcColor = vec4(0);\
           \n   for (int i = 0; i < in_noOfComponents; ++i)\
           \n     {\
@@ -3238,7 +3245,7 @@ inline std::string ShadingExit(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* ma
     }
     else
     {
-      std::string shaderStr("\
+      std::string shaderStr = discardWithoutSamples + std::string("\
          \n  g_srcColor = computeColor(l_maxValue,\
          \n                            computeOpacity(l_maxValue));\
          \n  g_fragColor.rgb = g_srcColor.rgb * g_srcColor.a;\
@@ -3248,12 +3255,8 @@ inline std::string ShadingExit(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* ma
         // The depth test of the offscreen buffer keeps the block with the
         // largest sample along the ray: write the sample to the depth.
         // Samples beyond [0, 1] look up the same transfer function entry as
-        // 0 or 1. A block without a valid sample does not draw.
+        // 0 or 1.
         shaderStr += std::string("\
-         \n  if (l_firstValue)\
-         \n  {\
-         \n    discard;\
-         \n  }\
          \n  gl_FragDepth = clamp(l_maxValue.w, 0.0, 1.0);");
       }
       return shaderStr;
@@ -3263,7 +3266,7 @@ inline std::string ShadingExit(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* ma
   {
     if (noOfComponents > 1 && independentComponents)
     {
-      return std::string("\
+      return discardWithoutSamples + std::string("\
           \n  g_srcColor = vec4(0);\
           \n  for (int i = 0; i < in_noOfComponents; ++i)\
           \n    {\
@@ -3277,7 +3280,7 @@ inline std::string ShadingExit(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* ma
     }
     else
     {
-      std::string shaderStr("\
+      std::string shaderStr = discardWithoutSamples + std::string("\
           \n  g_srcColor = computeColor(l_minValue,\
           \n                            computeOpacity(l_minValue));\
           \n  g_fragColor.rgb = g_srcColor.rgb * g_srcColor.a;\
@@ -3286,10 +3289,6 @@ inline std::string ShadingExit(vtkRenderer* vtkNotUsed(ren), vtkVolumeMapper* ma
       {
         // As for the maximum, the depth test keeps the smallest sample.
         shaderStr += std::string("\
-          \n  if (l_firstValue)\
-          \n  {\
-          \n    discard;\
-          \n  }\
           \n  gl_FragDepth = clamp(l_minValue.w, 0.0, 1.0);");
       }
       return shaderStr;

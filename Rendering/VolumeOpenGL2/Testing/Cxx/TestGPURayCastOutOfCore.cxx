@@ -867,6 +867,50 @@ int TestGPURayCastOutOfCore(int, char*[])
   scene.Mapper->SetBlendModeToMinimumIntensity();
   scene.SetLowThreshold(1.5);
   CheckMatch("minimum intensity", scene);
+  // A ray that crosses only blank voxels has no maximum nor minimum: nothing
+  // is drawn, also with colours that are opaque for every value. The cube is
+  // seen along z, its blank region as a rectangle.
+  {
+    Scene blank(image);
+    blank.Opacity->RemoveAllPoints();
+    blank.Opacity->AddPoint(-6.0, 0.8);
+    blank.Opacity->AddPoint(16.0, 0.8);
+    blank.Color->RemoveAllPoints();
+    blank.Color->AddRGBPoint(-6.0, 0.6, 0.6, 0.6);
+    blank.Color->AddRGBPoint(16.0, 0.9, 0.9, 0.9);
+    blank.Renderer->GetActiveCamera()->SetPosition(0.0, 0.0, 1.0);
+    blank.Renderer->GetActiveCamera()->SetFocalPoint(0.0, 0.0, 0.0);
+    blank.Renderer->GetActiveCamera()->SetViewUp(0.0, 1.0, 0.0);
+    blank.Renderer->GetActiveCamera()->ParallelProjectionOn();
+    blank.Renderer->ResetCamera();
+    // the pixels of the middle of the blank region and of the cube
+    double bounds[6];
+    image->GetBounds(bounds);
+    auto pixel = [&blank, &bounds](double x, double y)
+    {
+      blank.Renderer->SetWorldPoint(
+        bounds[0] + x * (bounds[1] - bounds[0]), bounds[2] + y * (bounds[3] - bounds[2]), 0.0, 1.0);
+      blank.Renderer->WorldToDisplay();
+      const double* display = blank.Renderer->GetDisplayPoint();
+      return 3 * (static_cast<vtkIdType>(display[1]) * 256 + static_cast<vtkIdType>(display[0]));
+    };
+    for (int mode :
+      { vtkVolumeMapper::MAXIMUM_INTENSITY_BLEND, vtkVolumeMapper::MINIMUM_INTENSITY_BLEND })
+    {
+      blank.Mapper->SetBlendMode(mode);
+      const std::string name = mode == vtkVolumeMapper::MAXIMUM_INTENSITY_BLEND
+        ? "blank voxels, maximum intensity"
+        : "blank voxels, minimum intensity";
+      CheckMatch(name, blank);
+      blank.Mapper->SetOutOfCoreMode(vtkOpenGLGPUVolumeRayCastMapper::OutOfCoreOff);
+      auto whole = blank.Render();
+      const int blankLevel = whole->GetValue(pixel(0.1, 0.875));
+      const int cubeLevel = whole->GetValue(pixel(0.5, 0.5));
+      std::cout << "  blank region " << blankLevel << ", cube " << cubeLevel << std::endl;
+      CHECK(blankLevel == 0);
+      CHECK(cubeLevel > 100);
+    }
+  }
   scene.SetThreshold(2.0);
   scene.Mapper->SetBlendModeToComposite();
   scene.Render();
