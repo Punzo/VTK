@@ -9,6 +9,11 @@
 // without the cell-to-point adjustment of the texture coordinates of point
 // data are off by up to half a texel, more near the faces of the volume:
 // 1 to 2 pixels for a slab at 10 <= x <= 20 in 0 <= x <= 32.
+//
+// The same slab without cropping, where only the values inside of it are
+// opaque, checks that each partition reads its own values: with the rows of
+// the points for the values of the cells each row would be shifted by one
+// more value than the row before, and the last ones read after the array.
 
 #include "vtkCamera.h"
 #include "vtkCellData.h"
@@ -66,14 +71,22 @@ bool FindEdges(vtkUnsignedCharArray* pixels, int width, int height, double& left
   return left >= 0.0 && right >= 0.0;
 }
 
-int CheckCropping(bool cellData, int partitions, double x0, double x1)
+int CheckSlab(bool cellData, int partitions, double x0, double x1, bool cropping)
 {
   // 33 points (32 cells) along each axis, spacing 1, origin 0.
   vtkNew<vtkImageData> image;
   image->SetDimensions(33, 33, 33);
   vtkNew<vtkFloatArray> values;
-  values->SetNumberOfTuples(cellData ? 32 * 32 * 32 : 33 * 33 * 33);
+  const int size = cellData ? 32 : 33;
+  values->SetNumberOfTuples(size * size * size);
   values->FillValue(1.0f);
+  // Without cropping the values are 0, transparent, outside of the slab; those
+  // of the points are interpolated: 0.5 at its faces
+  for (vtkIdType id = 0; !cropping && id < values->GetNumberOfTuples(); ++id)
+  {
+    const double x = static_cast<double>(id % size) + (cellData ? 0.5 : 0.0);
+    values->SetValue(id, x < x0 || x > x1 ? 0.0f : (x == x0 || x == x1 ? 0.5f : 1.0f));
+  }
   if (cellData)
   {
     image->GetCellData()->SetScalars(values);
@@ -95,10 +108,12 @@ int CheckCropping(bool cellData, int partitions, double x0, double x1)
   }
   mapper->SetCroppingRegionPlanes(x0, x1, -100.0, 100.0, -100.0, 100.0);
   mapper->SetCroppingRegionFlagsToSubVolume();
-  mapper->CroppingOn();
+  mapper->SetCropping(cropping);
 
   vtkNew<vtkPiecewiseFunction> opacity;
-  opacity->AddPoint(0.0, 1.0);
+  opacity->AddPoint(0.0, cropping ? 1.0 : 0.0);
+  opacity->AddPoint(0.49, cropping ? 1.0 : 0.0);
+  opacity->AddPoint(0.51, 1.0);
   opacity->AddPoint(2.0, 1.0);
   vtkNew<vtkColorTransferFunction> color;
   color->AddRGBPoint(0.0, 1.0, 1.0, 1.0);
@@ -106,7 +121,14 @@ int CheckCropping(bool cellData, int partitions, double x0, double x1)
   vtkNew<vtkVolumeProperty> property;
   property->SetScalarOpacity(opacity);
   property->SetColor(color);
-  property->SetInterpolationTypeToLinear();
+  if (cropping || !cellData)
+  {
+    property->SetInterpolationTypeToLinear();
+  }
+  else
+  {
+    property->SetInterpolationTypeToNearest();
+  }
   property->ShadeOff();
   vtkNew<vtkVolume> volume;
   volume->SetMapper(mapper);
@@ -141,7 +163,7 @@ int CheckCropping(bool cellData, int partitions, double x0, double x1)
   const double expectedRight = (x1 - 16.0) * 10.0 + 0.5 * width;
   double left = 0.0, right = 0.0;
   const std::string name = std::string(cellData ? "cell" : "point") + " data, " +
-    std::to_string(partitions) + " partition(s), slab " + std::to_string(x0) + " to " +
+    std::to_string(partitions) + " partition(s), " + (cropping ? "cropped" : "opaque") + " slab " + std::to_string(x0) + " to " +
     std::to_string(x1);
   if (!FindEdges(pixels, width, height, left, right))
   {
@@ -152,7 +174,7 @@ int CheckCropping(bool cellData, int partitions, double x0, double x1)
             << expectedLeft << " and " << expectedRight << std::endl;
   if (std::abs(left - expectedLeft) > 0.5 || std::abs(right - expectedRight) > 0.5)
   {
-    std::cerr << name << ": cropping edges off by " << left - expectedLeft << " and "
+    std::cerr << name << ": edges off by " << left - expectedLeft << " and "
               << right - expectedRight << " pixels" << std::endl;
     return 1;
   }
@@ -168,8 +190,11 @@ int TestGPURayCastCroppingPosition(int, char*[])
   {
     for (int partitions : { 1, 2 })
     {
-      failures += CheckCropping(cellData, partitions, 10.0, 20.0);
-      failures += CheckCropping(cellData, partitions, 2.0, 30.0);
+      for (bool cropping : { true, false })
+      {
+        failures += CheckSlab(cellData, partitions, 10.0, 20.0, cropping);
+        failures += CheckSlab(cellData, partitions, 2.0, 30.0, cropping);
+      }
     }
   }
   return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

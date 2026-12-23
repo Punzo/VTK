@@ -443,6 +443,13 @@ bool vtkVolumeTexture::LoadVolume(
       return false;
     }
     this->SplitVolume(imData, this->Partitions);
+    if (this->IsCellData == 1)
+    {
+      // As for a single block: the rows and the slices of the array have the
+      // size of the cells, not of the points (see CreateBlocks). The blocks are
+      // split from the extent of the points.
+      this->AdjustExtentForCell(this->FullExtent);
+    }
   }
   else // Single block
   {
